@@ -1,4 +1,4 @@
-# File types dezipper recognises inside encrypted archives, by file extension.
+# File types unlockit recognises inside encrypted archives, by file extension.
 #
 # For a file stored without compression, bytes that every file of the type
 # contains are known plaintext:
@@ -8,7 +8,7 @@
 #           Together with the header they feed the ZipCrypto known-plaintext
 #           attack, which decrypts an archive without its password.
 #
-# This file is compiled into dezipper.exe at build time (build.rs); nothing
+# This file is compiled into unlockit.exe at build time (build.rs); nothing
 # else needs to change to add a type or more known bytes. A mistake here fails
 # the build with a message saying what is wrong.
 #
@@ -23,7 +23,7 @@
 #
 # Only list bytes that EVERY file of the type has: what the format's
 # specification requires, not what is merely common (a version number, a
-# size, a typical next chunk). One wrong byte makes dezipper miss the right
+# size, a typical next chunk). One wrong byte makes unlockit miss the right
 # password whenever a file differs.
 #
 # The ZipCrypto attack needs 12 known bytes, 8 of them in a row; the byte right

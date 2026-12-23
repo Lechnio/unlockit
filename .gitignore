@@ -4,9 +4,11 @@
 # Build tools fetched per project (scripts/cargo.ps1)
 /.tools/
 
-# Files dezipper writes next to the archives it analyzes
+# Files unlockit writes next to the files it analyzes
 *.hash
-*.dezipper-resume
+*.unlockit-resume
+*.unlockit-keysearch
+*.possible.txt
 
 # Editors and OS
 .vscode/

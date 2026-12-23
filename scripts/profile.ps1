@@ -22,7 +22,7 @@ if (-not $admin) { throw 'Run this from an administrator PowerShell (the GPU cou
 
 $ncu = Get-ChildItem (Join-Path $Root '.tools\nsight') -Recurse -Filter ncu.bat -ErrorAction SilentlyContinue | Select-Object -First 1
 if (-not $ncu) { throw 'Nsight Compute not found in .tools\nsight.' }
-$tests = Get-ChildItem (Join-Path $Root 'target\release') -Recurse -Filter 'dezipper-*.exe' |
+$tests = Get-ChildItem (Join-Path $Root 'target\release') -Recurse -Filter 'unlockit-*.exe' |
     Where-Object { $_.Directory.Name -in @('out', 'deps') } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $tests) { throw 'Test binary not found: run .\scripts\cargo.cmd test --release --no-run first.' }
 

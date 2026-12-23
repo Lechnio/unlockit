@@ -1,0 +1,3 @@
+// Author: Lechnio (https://github.com/Lechnio)
+// Windows resources: the icon shown for unlockit.exe in Explorer and the taskbar.
+1 ICON "icon.ico"

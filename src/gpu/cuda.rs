@@ -1,6 +1,6 @@
 // Author: Lechnio (https://github.com/Lechnio)
 //! The CUDA backend for NVIDIA GPUs. The kernels were compiled to PTX when
-//! dezipper was built (build.rs); the driver (nvcuda.dll, loaded at run time)
+//! unlockit was built (build.rs); the driver (nvcuda.dll, loaded at run time)
 //! turns it into code for the GPU. Without the driver or the PTX, or if
 //! anything here fails, the GPU is driven through OpenCL instead.
 

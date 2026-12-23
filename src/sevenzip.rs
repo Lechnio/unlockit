@@ -662,7 +662,7 @@ mod tests {
 
     #[test]
     fn every_codec_decodes() {
-        let plain: Vec<u8> = b"dezipper 7z codec test, ".iter().cycle().take(5000).copied().collect();
+        let plain: Vec<u8> = b"unlockit 7z codec test, ".iter().cycle().take(5000).copied().collect();
         roundtrip(Codec::Copy, plain.clone(), &plain);
 
         let mut lzma = vec![];

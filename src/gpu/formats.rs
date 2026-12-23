@@ -6,6 +6,7 @@ use super::ZIP_STORED;
 use super::limits::ZC_STORED_PREFIXES;
 use crate::archive::Kind;
 use crate::check::CRC_TABLE;
+use crate::pdf::GpuJob;
 
 /// The encryption header that precedes every ZipCrypto file's data.
 const HEADER_LEN: usize = 12;
@@ -79,6 +80,18 @@ impl KernelSpec {
             }
             Kind::Rar3Hp { salt, .. } | Kind::Rar3File { salt, .. } => keys("rar3", vec![Bytes(salt.to_vec())]),
             Kind::SevenZip(sz) => keys("sevenzip", vec![Bytes(sz.salt.clone()), U32(sz.salt.len() as u32), U32(sz.cycles as u32)]),
+            Kind::Pdf(pdf) | Kind::PdfKey(pdf) => match pdf.gpu_job(matches!(kind, Kind::PdfKey(_))) {
+                GpuJob::Rc4 { mode, rev, key_len, rounds, want, msg, msg_blocks, probe, pmsg, pdata } => filter(
+                    "pdf_rc4",
+                    vec![U32(mode), U32(rev), U32(key_len), U32(rounds), U32(want), Words(msg), U32(msg_blocks), U32(probe), Words(pmsg), Words(pdata)],
+                ),
+                GpuJob::R5User { s0, s1, want } => filter("pdf_r5", vec![U32(s0), U32(s1), U32(want)]),
+                GpuJob::R5Owner { tail, extra_len, want } => {
+                    let words = tail.len() as u32;
+                    filter("pdf_r5_owner", vec![Words(tail), U32(words), U32(extra_len), U32(want)])
+                }
+                GpuJob::R6 { salt, udata, ulen, want } => filter("pdf_r6", vec![Bytes(salt), Bytes(udata), U32(ulen), U32(want)]),
+            },
         }
     }
 }

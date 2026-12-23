@@ -1,5 +1,5 @@
 # Author: Lechnio (https://github.com/Lechnio)
-# Builds the release dezipper.exe on Windows and keeps it as a downloadable artifact.
+# Builds the release unlockit.exe on Windows and keeps it as a downloadable artifact.
 name: Build
 
 on:
@@ -23,9 +23,9 @@ jobs:
       - name: Build (with the CUDA kernels)
         shell: pwsh
         run: ./scripts/cargo.ps1 build --release --locked
-      - name: Upload dezipper.exe
+      - name: Upload unlockit.exe
         uses: actions/upload-artifact@v4
         with:
-          name: dezipper-windows-x64
-          path: target/release/dezipper.exe
+          name: unlockit-windows-x64
+          path: target/release/unlockit.exe
           if-no-files-found: error

@@ -1,7 +1,7 @@
 // Author: Lechnio (https://github.com/Lechnio)
 //! Build steps: compiles signatures.toml into a Rust table (see
 //! src/signature_compile.rs), the GPU kernels into CUDA PTX when NVRTC is
-//! available, and embeds the program icon into dezipper.exe (Windows only).
+//! available, and embeds the program icon into unlockit.exe (Windows only).
 
 #[path = "src/signature_compile.rs"]
 mod signature_compile;
@@ -20,7 +20,7 @@ const CUDA_ARCH: &str = "compute_52";
 fn main() {
     println!("cargo:rerun-if-changed={SIGNATURES}");
     println!("cargo:rerun-if-changed=src/signature_compile.rs");
-    println!("cargo:rerun-if-changed=assets/dezipper.rc");
+    println!("cargo:rerun-if-changed=assets/unlockit.rc");
     println!("cargo:rerun-if-changed=assets/icon.ico");
 
     let source = std::fs::read_to_string(SIGNATURES).unwrap_or_else(|e| panic!("cannot read {SIGNATURES}: {e}"));
@@ -30,7 +30,7 @@ fn main() {
     write_if_changed("kernels.ptx", cuda_kernels().as_bytes());
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("assets/dezipper.rc", embed_resource::NONE).manifest_optional().unwrap();
+        embed_resource::compile("assets/unlockit.rc", embed_resource::NONE).manifest_optional().unwrap();
     }
 }
 

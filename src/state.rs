@@ -56,7 +56,7 @@ pub struct State {
 
 pub fn path_for(archive: &Path) -> PathBuf {
     let mut s = archive.as_os_str().to_os_string();
-    s.push(".dezipper-resume");
+    s.push(".unlockit-resume");
     PathBuf::from(s)
 }
 

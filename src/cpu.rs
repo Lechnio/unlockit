@@ -60,7 +60,7 @@ fn run<J: Jobs>(kind: &Kind, jobs: &J, workload: Vec<(u128, f64)>, threads: usiz
     });
 
     if let Some(pw) = found.into_inner().unwrap() {
-        return Outcome::Found(String::from_utf8_lossy(&pw).into_owned());
+        return Outcome::Found(crate::check::shown(kind, &pw));
     }
     let next = next.into_inner().min(jobs.count());
     if next < jobs.count() { Outcome::Stopped(jobs.resume_point(next)) } else { Outcome::Exhausted }

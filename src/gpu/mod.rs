@@ -50,6 +50,10 @@ pub enum Api {
 /// Why this attack cannot run on the GPU, or `None` if it can.
 pub fn unsupported_reason(kind: &Kind, mask: &Mask) -> Option<&'static str> {
     match kind {
+        Kind::Pdf(p) if p.r >= 5 && mask.max > crate::pdf::GPU_MAX_PW_AES256 => {
+            Some("the AES-256 PDF kernels handle passwords up to 32 characters")
+        }
+        Kind::Pdf(_) | Kind::PdfKey(_) => None,
         Kind::Rar5 { .. } | Kind::ZipAes { .. } => None,
         Kind::ZipCrypto { files } if matches!(files[0].method, ZIP_STORED | ZIP_DEFLATED) => None,
         Kind::ZipCrypto { .. } => Some("the test file uses a compression method only the CPU can check"),
@@ -117,10 +121,11 @@ fn run_on(gpus: &[Gpu], kind: &Kind, mask: &Mask, ctl: &Control, resume: Option<
     })
 }
 
-/// The ZipCrypto kernel tries every last character of a prefix itself.
+/// The ZipCrypto and the fast PDF kernels try every last character of a prefix themselves.
 fn candidates_per_item(kind: &Kind, mask: &Mask) -> u64 {
     match kind {
-        Kind::ZipCrypto { .. } => mask.charset.len() as u64,
+        Kind::ZipCrypto { .. } | Kind::PdfKey(_) => mask.charset.len() as u64,
+        Kind::Pdf(p) if p.r <= 5 => mask.charset.len() as u64,
         _ => 1,
     }
 }

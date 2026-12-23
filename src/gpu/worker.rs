@@ -154,7 +154,7 @@ impl<E: Engine> Worker<E> {
         let full_check = |idx: u128| {
             let mut buf = [0u8; Mask::MAX_LEN];
             let l = c.mask.write(b.len, idx, &mut buf);
-            accept(c.kind, &buf[..l], &c.ctl.possible).then(|| String::from_utf8_lossy(&buf[..l]).into_owned())
+            accept(c.kind, &buf[..l], &c.ctl.possible).then(|| crate::check::shown(c.kind, &buf[..l]))
         };
         if self.returns_keys {
             let keys = results.as_chunks::<KEY_OUTPUT_WORDS>().0;

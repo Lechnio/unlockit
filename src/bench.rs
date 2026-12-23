@@ -82,7 +82,7 @@ fn export_hashcat_hashes() {
                 (13600, format!("$zip2$*0*{strength}*0*{}*{}*{:x}*{}*{}*$/zip2$", hex(salt), hex(verifier), enc.len(), hex(enc), hex(auth)))
             }
             Kind::SevenZip(sz) => (11600, sz.hash().unwrap()),
-            Kind::ZipCrypto { .. } => continue,
+            Kind::ZipCrypto { .. } | Kind::Pdf(_) | Kind::PdfKey(_) => continue,
         };
         std::fs::write(dir.join(format!("{name}.{mode}.hash")), hash + "\n").unwrap();
     }
@@ -354,7 +354,51 @@ fn every_format() -> Vec<(&'static str, Kind)> {
         ("zipcrypto-store64k", targets::zip_crypto_sized(false, 64 * 1024)),
         ("zipcrypto-defl", targets::zip_crypto(true)),
         ("7z", targets::sevenzip(10)),
+        ("pdf-r2", crate::pdf::target(2, false, PASSWORD)),
+        ("pdf-r3", crate::pdf::target(3, false, PASSWORD)),
+        ("pdf-r4", crate::pdf::target(4, false, PASSWORD)),
+        ("pdf-r4-owner", crate::pdf::target(4, true, PASSWORD)),
+        ("pdf-r3-probe", crate::pdf::probe_target(3, false, PASSWORD)),
+        ("pdf-r4-aes-probe", crate::pdf::probe_target(4, true, PASSWORD)),
+        ("pdf-r5", crate::pdf::target(5, false, PASSWORD)),
+        ("pdf-r5-owner", crate::pdf::target(5, true, PASSWORD)),
+        ("pdf-r6", crate::pdf::target(6, false, PASSWORD)),
+        ("pdf-r6-owner", crate::pdf::target(6, true, PASSWORD)),
     ]
+}
+
+/// The 40-bit PDF key search, with a key whose bytes come from "abcd".
+fn pdf_key_targets() -> Vec<(&'static str, Kind)> {
+    vec![("pdf-key-r2", crate::pdf::key_target(2, b"dcbad")), ("pdf-key-r3", crate::pdf::key_target(3, b"dcbad"))]
+}
+
+fn key_mask() -> Mask {
+    Mask { charset: b"abcd".to_vec(), min: 5, max: 5 }
+}
+
+fn assert_key(out: Outcome, name: &str) {
+    match out {
+        Outcome::Found(key) => assert_eq!(key, crate::archive::hex(b"dcbad"), "{name}"),
+        _ => panic!("{name}: key not found"),
+    }
+}
+
+#[test]
+fn cpu_finds_pdf_keys() {
+    for (name, kind) in pdf_key_targets() {
+        assert_key(crate::cpu::run_mask(&kind, &key_mask(), 4, &Control::default(), None), name);
+    }
+}
+
+#[test]
+#[ignore]
+fn gpu_finds_pdf_keys() {
+    for api in gpu_apis() {
+        for (name, kind) in pdf_key_targets() {
+            let out = crate::gpu::run_mask(&kind, &key_mask(), api, &Control::default(), None).unwrap_or_else(|e| panic!("{api:?} {name}: {e}"));
+            assert_key(out, name);
+        }
+    }
 }
 
 #[test]

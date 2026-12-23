@@ -50,16 +50,20 @@ pub enum Kind {
     ZipCrypto { files: Vec<ZcFile> },
     ZipAes { salt: Vec<u8>, klen: usize, verifier: [u8; 2], enc: Vec<u8>, auth: [u8; 10] },
     SevenZip(Box<crate::sevenzip::SevenZip>),
+    Pdf(Box<crate::pdf::Pdf>),
+    /// A 40-bit PDF whose file key itself is searched: the candidates are keys, not passwords.
+    PdfKey(Box<crate::pdf::Pdf>),
 }
 
 impl Kind {
     /// The relative cost of testing one password of this length. Only the
-    /// stream-hashing KDFs (RAR 3.x, 7z) hash the password in every round, so
+    /// stream-hashing KDFs (RAR 3.x, 7z, PDF R6) hash the password in every round, so
     /// their cost grows with its length; the others hash it once.
     pub fn cost_of_length(&self, len: usize) -> f64 {
         match self {
             Kind::SevenZip(sz) => (sz.salt.len() + 2 * len + 8) as f64,
             Kind::Rar3Hp { .. } | Kind::Rar3File { .. } => (2 * len + 11) as f64,
+            Kind::Pdf(p) if p.r >= 6 => (len.min(127) + 32) as f64,
             _ => 1.0,
         }
     }
@@ -126,6 +130,16 @@ pub fn analyze(path: &Path, opts: Options) -> R<Target> {
     if head.starts_with(b"PK\x03\x04") {
         return zip::analyze(rd, opts);
     }
+    // before the signature scans below: a PDF may embed any other file
+    if find(&head[..head.len().min(1024)], crate::pdf::SIGNATURE).is_some() {
+        return crate::pdf::analyze(path, opts.trust_extensions);
+    }
+    // a text file whose first line is a $pdf$ hash (also John's "name:$pdf$...")
+    let text = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&head).trim_ascii_start();
+    let line = text.split(|&c| c == b'\n').next().unwrap_or_default().trim_ascii_end();
+    if line.len() < 4096 && line.iter().all(|c| c.is_ascii_graphic() || *c == b' ') && find(line, crate::pdf::HASH_PREFIX).is_some() {
+        return crate::pdf::from_hash(&String::from_utf8_lossy(line));
+    }
     if let Some(p) = find(&head, crate::sevenzip::SIGNATURE) {
         let t = crate::sevenzip::analyze(&mut |off, n| rd.at(off, n), p as u64)?;
         return Ok(with_sfx_note(t, p));
@@ -137,7 +151,7 @@ pub fn analyze(path: &Path, opts: Options) -> R<Target> {
         return Ok(with_sfx_note(rar4::analyze(&mut rd, p as u64, opts)?, p));
     }
     // a ZIP behind an SFX stub: found by its central directory at the end
-    zip::analyze(rd, opts).map_err(|_| "unknown file format (supported: RAR 3.x/4.x, RAR5, ZIP, 7z)".into())
+    zip::analyze(rd, opts).map_err(|_| "unknown file format (supported: RAR 3.x/4.x, RAR5, ZIP, 7z, PDF, a $pdf$ hash)".into())
 }
 
 fn with_sfx_note(mut t: Target, p: usize) -> Target {

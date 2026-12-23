@@ -24,6 +24,17 @@ pub fn cpu_batch(kind: &Kind) -> u64 {
         Kind::ZipAes { .. } => 2048,
         Kind::ZipCrypto { .. } => 1 << 16,
         Kind::SevenZip(_) => 2,
+        Kind::Pdf(p) => p.cpu_batch(),
+        Kind::PdfKey(p) if p.r == 2 => 1 << 16,
+        Kind::PdfKey(_) => 4096,
+    }
+}
+
+/// A found candidate as shown to the user: the text of a password, or a file key in hex.
+pub fn shown(kind: &Kind, found: &[u8]) -> String {
+    match kind {
+        Kind::PdfKey(_) => crate::archive::hex(found),
+        _ => String::from_utf8_lossy(found).into_owned(),
     }
 }
 
@@ -96,6 +107,8 @@ pub fn check(kind: &Kind, pw: &[u8]) -> bool {
         Kind::ZipAes { salt, klen, verifier, enc, auth } => zip_aes(pw, salt, *klen, verifier, enc, auth),
         Kind::ZipCrypto { files } => zipcrypto(files, pw),
         Kind::SevenZip(sz) => sevenzip_key_matches(sz, &sevenzip_kdf(pw, &sz.salt, sz.cycles)),
+        Kind::Pdf(p) => p.check(pw),
+        Kind::PdfKey(p) => p.key_check(pw),
     }
 }
 

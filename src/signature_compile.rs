@@ -1,6 +1,6 @@
 // Author: Lechnio (https://github.com/Lechnio)
 //! Compiles signatures.toml into Rust source: a constant table of byte
-//! literals. Used by build.rs at compile time; nothing here runs in dezipper.
+//! literals. Used by build.rs at compile time; nothing here runs in unlockit.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;

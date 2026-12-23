@@ -1,12 +1,63 @@
 // Author: Lechnio (https://github.com/Lechnio)
-//! Console logging: `HH:MM:SS [LEVEL] message`.
+//! Console logging: `HH:MM:SS [LEVEL] message`. The window also gets every
+//! line (`set_sink`) and the latest progress (`latest`).
 
 use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::time::Instant;
+
+static SINK: Mutex<Option<Sender<String>>> = Mutex::new(None);
+static LATEST: Mutex<Option<Snapshot>> = Mutex::new(None);
+static INTERACTIVE: AtomicBool = AtomicBool::new(true);
 
 pub fn emit(level: &str, msg: String) {
     let ts = chrono::Local::now().format("%H:%M:%S");
-    println!("{ts} [{level}] {msg}");
+    let line = format!("{ts} [{level}] {msg}");
+    println!("{line}");
+    if let Some(tx) = SINK.lock().unwrap().as_ref() {
+        let _ = tx.send(line);
+    }
+}
+
+/// Every following line also goes to `tx` (the window's log view).
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn set_sink(tx: Option<Sender<String>>) {
+    *SINK.lock().unwrap() = tx;
+}
+
+/// Whether a question can be put to someone (not in the window).
+pub fn interactive() -> bool {
+    INTERACTIVE.load(Ordering::Relaxed)
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn set_interactive(on: bool) {
+    INTERACTIVE.store(on, Ordering::Relaxed);
+}
+
+/// The state of the running search, for a progress bar.
+#[derive(Clone, Copy, Default)]
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub struct Snapshot {
+    pub done: u128,
+    pub total: u128,
+    /// Candidates per second (0 until the first report).
+    pub speed: f64,
+    /// Seconds left (NaN until the first report).
+    pub remaining: f64,
+}
+
+/// The latest progress; `None` before a search starts.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn latest() -> Option<Snapshot> {
+    *LATEST.lock().unwrap()
+}
+
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub fn clear_latest() {
+    *LATEST.lock().unwrap() = None;
 }
 
 #[macro_export]
@@ -79,6 +130,11 @@ impl Progress {
     /// `done` = all candidates behind us, including the skipped ones.
     pub fn update(&mut self, done: u128) {
         let now = self.started.elapsed().as_secs_f64();
+        {
+            let mut latest = LATEST.lock().unwrap();
+            let last = latest.unwrap_or(Snapshot { speed: 0.0, remaining: f64::NAN, ..Default::default() });
+            *latest = Some(Snapshot { done, total: self.total, ..last });
+        }
         if now - self.last_report < Self::INTERVAL_S || done <= self.skipped {
             return;
         }
@@ -92,13 +148,15 @@ impl Progress {
         let seconds = now - since;
         let speed = (done - done_then) as f64 / seconds;
         let work_speed = (self.work(done) - self.work(done_then)) / seconds;
+        let remaining = (self.work(self.total) - self.work(done)) / work_speed;
+        *LATEST.lock().unwrap() = Some(Snapshot { done, total: self.total, speed, remaining });
         crate::info!(
             "Progress: {} / {} ({:.3}%), {} H/s, remaining ~{}",
             num(done),
             num(self.total),
             100.0 * done as f64 / self.total as f64,
             num(speed as u128),
-            dur((self.work(self.total) - self.work(done)) / work_speed)
+            dur(remaining)
         );
     }
 }

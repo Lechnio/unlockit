@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
   <!-- Author: Lechnio (https://github.com/Lechnio) -->
-  <!-- dezipper at 16-32 px: the same picture without text, bytes as squares -->
+  <!-- unlockit at 16-32 px: the same picture without text, bytes as squares -->
   <path d="M3 9a2 2 0 0 1 2-2h7l2 2h13a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" fill="#D9951F"/>
   <rect x="2" y="12" width="28" height="18" rx="2" fill="#F6BE3A"/>
   <path d="M11 12 L16 22 L21 12 Z" fill="#1C2130"/>

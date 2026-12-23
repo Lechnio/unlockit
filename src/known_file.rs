@@ -32,13 +32,13 @@ pub fn recover_keys(archive: &Path, original: &Path) -> R<Keys> {
             if found.is_empty() {
                 return Err(format!(
                     "could not reproduce how {} was compressed (no deflate setting gives its {} bytes); \
-                     the archiver used may not be one dezipper can imitate",
+                     the archiver used may not be one unlockit can imitate",
                     entry.name, entry.packed
                 ));
             }
             found
         }
-        m => return Err(format!("{} uses compression method {m}, which dezipper cannot reproduce", entry.name)),
+        m => return Err(format!("{} uses compression method {m}, which unlockit cannot reproduce", entry.name)),
     };
 
     for (how, plain) in &variants {
@@ -88,7 +88,7 @@ fn recompressions(content: &[u8], packed: u64) -> Vec<(String, Vec<u8>)> {
                 }
             }
         }
-        None => crate::info!("7-Zip not found - only dezipper's own deflate is tried (install 7-Zip to match archives it made)"),
+        None => crate::info!("7-Zip not found - only unlockit's own deflate is tried (install 7-Zip to match archives it made)"),
     }
     if out.is_empty() {
         crate::info!("The archive has {packed} compressed bytes; the reproductions had {tried:?}");
@@ -113,7 +113,7 @@ fn seven_zip() -> Option<PathBuf> {
 
 /// `content` deflated by 7-Zip at `level`, through a temporary unencrypted ZIP.
 fn seven_zip_deflate(exe: &Path, content: &[u8], level: u32) -> R<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("dezipper-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("unlockit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let (input, zip) = (dir.join("original"), dir.join(format!("level{level}.zip")));
     let result = (|| {
