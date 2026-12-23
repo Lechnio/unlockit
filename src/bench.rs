@@ -364,6 +364,8 @@ fn every_format() -> Vec<(&'static str, Kind)> {
         ("pdf-r5-owner", crate::pdf::target(5, true, PASSWORD)),
         ("pdf-r6", crate::pdf::target(6, false, PASSWORD)),
         ("pdf-r6-owner", crate::pdf::target(6, true, PASSWORD)),
+        ("pdf-r7", crate::pdf::target(7, false, PASSWORD)),
+        ("pdf-r7-owner", crate::pdf::target(7, true, PASSWORD)),
     ]
 }
 

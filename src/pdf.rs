@@ -1,6 +1,6 @@
 // Author: Lechnio (https://github.com/Lechnio)
 //! PDF: reading the Standard security handler (the equivalent of pdf2john),
-//! checking passwords for every revision (R2-R6), and the 40-bit RC4 key
+//! checking passwords for every revision (R2-R7), and the 40-bit RC4 key
 //! search that opens old documents without the password.
 //!
 //! What each revision derives from a password:
@@ -8,6 +8,8 @@
 //! - R3/R4 (PDF 1.4-1.7): RC4 or AES-128, the same key hashed 50 more times; U from 20 RC4 passes
 //! - R5 (Acrobat 9): AES-256, one SHA-256 of password and salt (deprecated: very fast to guess)
 //! - R6 (PDF 2.0): AES-256, Algorithm 2.B (SHA-256/384/512 and AES-128, 64+ data-dependent rounds)
+//! - R7 (ISO/TS 32003, V 6): the R6 password check and keys, but strings and
+//!   streams in AES-256-GCM (crypt filter /AESV4) instead of AES-256-CBC
 
 use crate::archive::{Kind, Target, hex};
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -88,7 +90,7 @@ pub struct Pdf {
     pub u: Vec<u8>,
     pub oe: Vec<u8>,
     pub ue: Vec<u8>,
-    /// The crypt filter method of streams (V4/V5): V2 = RC4, AESV2, AESV3.
+    /// The crypt filter method of streams (V4-V6): V2 = RC4, AESV2, AESV3, AESV4 (GCM).
     pub cfm: Option<Vec<u8>>,
     /// Length of the file key in bytes: 5-16 for RC4/AES-128, 32 for AES-256.
     pub key_len: usize,
@@ -367,7 +369,16 @@ impl Pdf {
             }
             5 => "AES-256 (CBC), Standard security handler R5 (Acrobat 9) - deprecated: one SHA-256 per password".into(),
             6 => "AES-256 (CBC), Standard security handler R6 (PDF 2.0), key: SHA-256/384/512 + AES-128, 64+ rounds".into(),
-            r => format!("Standard security handler R{r} (newer than R6, checked with the R6 password hash)"),
+            7 => {
+                // V 6 declares at least one AESV4 filter; streams may still use another
+                let cipher = match self.cfm.as_deref() {
+                    Some(b"AESV3") => "AES-256 (CBC) streams",
+                    Some(b"None") => "AES-256-GCM strings, unencrypted streams",
+                    _ => "AES-256-GCM",
+                };
+                format!("{cipher}, Standard security handler R7 (ISO/TS 32003), key: SHA-256/384/512 + AES-128, 64+ rounds (as R6)")
+            }
+            r => format!("Standard security handler R{r} (newer than R7, checked with the R6 password hash)"),
         }
     }
 
@@ -740,6 +751,9 @@ fn target_for(pdf: Pdf) -> Target {
     }
     if pdf.r == 5 {
         t.details.push("Weakness    : R5 checks a password with a single SHA-256, so guessing runs very fast".into());
+    }
+    if pdf.r == 7 {
+        t.details.push("Hash        : R7 checks passwords exactly as R6 does; with *7* changed to *6* the hash is an R6 one (hashcat -m 10700)".into());
     }
     if let Some(pr) = &pdf.probe {
         t.details.push(format!(
@@ -1206,9 +1220,32 @@ pub fn target(r: u32, owner: bool, password: &[u8]) -> Kind {
         let hash = |pw: &[u8], salt: &[u8], udata: &[u8]| if r == 5 { sha256_r5(pw, salt, udata) } else { hash_2b(pw, salt, udata) };
         let u = [&hash(user, &[1; 8], &[])[..], &[1; 8], &[2; 8]].concat();
         let o = [&hash(owner_pw, &[3; 8], &u)[..], &[3; 8], &[4; 8]].concat();
-        Pdf::new(5, r, 256, -4, true, id, o, u, vec![], vec![], None).unwrap()
+        // /UE and /OE wrap the file key with the hash of the key salt (bytes 40..48)
+        let ue = aes256_wrap(&hash(user, &u[40..48], &[]), &TEST_FILE_KEY);
+        let oe = aes256_wrap(&hash(owner_pw, &o[40..48], &u), &TEST_FILE_KEY);
+        let (v, cfm) = if r == 7 { (6, b"AESV4".to_vec()) } else { (5, b"AESV3".to_vec()) };
+        Pdf::new(v, r, 256, -4, true, id, o, u, oe, ue, Some(cfm)).unwrap()
     };
     Kind::Pdf(Box::new(pdf))
+}
+
+/// The file key of the R5-R7 documents `target` makes.
+#[cfg(test)]
+pub const TEST_FILE_KEY: [u8; 32] = *b"synthetic 32-byte file key, R5+!";
+
+/// What `aes256_unwrap` undoes: AES-256-CBC, zero IV, no padding.
+#[cfg(test)]
+fn aes256_wrap(key: &[u8; 32], plain: &[u8; 32]) -> Vec<u8> {
+    let aes = aes::Aes256::new(key.into());
+    let mut prev = [0u8; 16];
+    let mut out = vec![];
+    for p in plain.as_chunks::<16>().0 {
+        let mut block = aes::Block::from(std::array::from_fn::<u8, 16, _>(|i| p[i] ^ prev[i]));
+        aes.encrypt_block(&mut block);
+        prev = block.into();
+        out.extend_from_slice(&prev);
+    }
+    out
 }
 
 /// `target(r, false, password)` with a stream to probe: a zlib start encrypted
@@ -1402,11 +1439,15 @@ mod tests {
 
     #[test]
     fn made_targets_open_with_their_passwords() {
-        for r in 2..=6 {
+        for r in 2..=7 {
             for owner in [false, true] {
                 let Kind::Pdf(pdf) = target(r, owner, b"dcba") else { panic!() };
                 assert_eq!(pdf.role == Role::Owner, owner, "R{r}");
                 assert!(pdf.check(b"dcba") && !pdf.check(b"dcbb"), "R{r} owner={owner}");
+                if r >= 5 {
+                    let user: &[u8] = if owner { b"" } else { b"dcba" };
+                    assert_eq!(pdf.file_key_from_user(user).as_deref(), Some(&TEST_FILE_KEY[..]), "R{r} /UE");
+                }
             }
         }
         for r in [2, 3] {
@@ -1442,6 +1483,23 @@ mod tests {
             let Some(Kind::Pdf(back)) = &again.kind else { panic!() };
             assert!(back.check(b"123456"));
         }
+    }
+
+    #[test]
+    fn r7_is_named_and_its_hash_reads_back() {
+        let Kind::Pdf(pdf) = target(7, false, b"dcba") else { panic!() };
+        assert_eq!((pdf.v, pdf.r, pdf.key_len), (6, 7, 32));
+        assert_eq!(pdf.hashcat_mode(), None);
+        assert!(pdf.method().starts_with("AES-256-GCM, Standard security handler R7 (ISO/TS 32003)"), "{}", pdf.method());
+        assert!(matches!(pdf.gpu_job(false), GpuJob::R6 { ulen: 0, .. }));
+        let hash = pdf.hash();
+        assert!(hash.starts_with("$pdf$6*7*256*-4*1*16*"), "{hash}");
+        assert_eq!(hash.split('*').count(), 15, "with /OE and /UE");
+        let t = from_hash(&hash).unwrap();
+        let Some(Kind::Pdf(back)) = &t.kind else { panic!() };
+        assert!(back.check(b"dcba") && !back.check(b"dcbb"));
+        assert_eq!(back.file_key_from_user(b"dcba").as_deref(), Some(&TEST_FILE_KEY[..]));
+        assert!(t.method.contains("R7") && t.hashcat_mode.is_none(), "{}", t.method);
     }
 
     #[test]
