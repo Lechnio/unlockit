@@ -357,7 +357,10 @@ fn zip_bytes(entries: &[Entry], encrypted_directory: bool) -> Vec<u8> {
 }
 
 fn analyze(name: &str, bytes: &[u8]) -> Target {
-    let path = std::env::temp_dir().join(format!("unlockit-test-{}-{name}.zip", std::process::id()));
+    // unique per call: tests running in parallel may analyze archives of the same name
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("unlockit-test-{}-{n}-{name}.zip", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     let t = super::analyze(&path, Options { trust_extensions: true });
     let _ = std::fs::remove_file(&path);
