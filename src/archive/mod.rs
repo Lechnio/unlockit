@@ -141,7 +141,7 @@ pub fn analyze(path: &Path, opts: Options) -> R<Target> {
         return crate::pdf::from_hash(&String::from_utf8_lossy(line));
     }
     if let Some(p) = find(&head, crate::sevenzip::SIGNATURE) {
-        let t = crate::sevenzip::analyze(&mut |off, n| rd.at(off, n), p as u64)?;
+        let t = crate::sevenzip::analyze(&mut |off, n| rd.at(off, n), p as u64, path)?;
         return Ok(with_sfx_note(t, p));
     }
     if let Some(p) = find(&head, rar5::SIGNATURE) {

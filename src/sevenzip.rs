@@ -2,15 +2,41 @@
 //! 7-Zip archives: reading the header (plain, compressed or encrypted) and
 //! picking the encrypted stream that verifies a password most cheaply.
 
+mod bcj2;
+mod filters;
+mod unpack;
+
 use crate::archive::{Kind, Target, hex};
+use filters::{Arch, Filter};
 use std::io::{BufRead, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+pub use unpack::{Bcj2, Stream, Tail, key_matches};
 
 type R<T> = Result<T, String>;
 
 pub const SIGNATURE: &[u8] = b"7z\xBC\xAF\x27\x1C";
 const SIGNATURE_HEADER_LEN: u64 = 32;
 const MAX_HEADER: u64 = 64 << 20;
-const MAX_TEST_STREAM: u64 = 64 << 20;
+/// Of a packed stream, at most this much is kept in memory; the rest is read
+/// from the archive when a key gets that far (a multiple of the AES block).
+const MAX_IN_MEMORY: u64 = 64 << 20;
+
+#[cfg(not(test))]
+fn in_memory_limit() -> u64 {
+    MAX_IN_MEMORY
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test send a small archive down the large-stream path.
+    static IN_MEMORY: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_IN_MEMORY) };
+}
+
+#[cfg(test)]
+fn in_memory_limit() -> u64 {
+    IN_MEMORY.with(|c| c.get())
+}
 
 mod id {
     pub const END: u8 = 0x00;
@@ -37,8 +63,10 @@ const METHOD_COPY: &[u8] = &[0x00];
 const METHOD_LZMA: &[u8] = &[0x03, 0x01, 0x01];
 const METHOD_LZMA2: &[u8] = &[0x21];
 const METHOD_DEFLATE: &[u8] = &[0x04, 0x01, 0x08];
+const METHOD_DEFLATE64: &[u8] = &[0x04, 0x01, 0x09];
 const METHOD_PPMD: &[u8] = &[0x03, 0x04, 0x01];
 const METHOD_BZIP2: &[u8] = &[0x04, 0x02, 0x02];
+const METHOD_BCJ2: &[u8] = &[0x03, 0x03, 0x01, 0x1B];
 
 /// How the bytes behind the AES layer are encoded.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -47,68 +75,78 @@ pub enum Codec {
     Lzma { props: [u8; 5] },
     Lzma2 { dict: u8 },
     Deflate,
+    Deflate64,
     /// PPMd variant H; `props` = model order, then the memory size (u32 LE).
     Ppmd { props: [u8; 5] },
     Bzip2,
 }
 
 impl Codec {
-    /// 7z2john / hashcat "data type" of the hash.
-    fn hash_type(self) -> u8 {
+    /// 7z2john / hashcat "data type" of the hash; hashcat has none for Deflate64.
+    fn hash_type(self) -> Option<u8> {
         match self {
-            Codec::Copy => 0,
-            Codec::Lzma { .. } => 1,
-            Codec::Lzma2 { .. } => 2,
-            Codec::Ppmd { .. } => 3,
-            Codec::Bzip2 => 6,
-            Codec::Deflate => 7,
+            Codec::Copy => Some(0),
+            Codec::Lzma { .. } => Some(1),
+            Codec::Lzma2 { .. } => Some(2),
+            Codec::Ppmd { .. } => Some(3),
+            Codec::Bzip2 => Some(6),
+            Codec::Deflate => Some(7),
+            Codec::Deflate64 => None,
         }
     }
     fn attributes(self) -> Vec<u8> {
         match self {
             Codec::Lzma { props } | Codec::Ppmd { props } => props.to_vec(),
             Codec::Lzma2 { dict } => vec![dict],
-            Codec::Copy | Codec::Deflate | Codec::Bzip2 => vec![],
+            Codec::Copy | Codec::Deflate | Codec::Deflate64 | Codec::Bzip2 => vec![],
         }
     }
 }
 
-/// An encrypted 7z stream and how to recognise its correct decryption.
+/// An encrypted 7z folder (block) and how to recognise its correct decryption.
+/// All its AES coders share one key (the same salt and cycles), each its own IV.
 pub struct SevenZip {
     pub cycles: u8,
     pub salt: Vec<u8>,
-    pub iv: [u8; 16],
-    /// The encrypted stream (a multiple of the AES block).
-    pub data: Vec<u8>,
-    /// Bytes the AES layer decrypts to; the rest of the last block is zero padding.
-    pub aes_out: u64,
-    pub codec: Codec,
-    /// Size of the codec's output.
-    pub decoded: u64,
-    /// CRC-32 of the first `crc_len` decoded bytes. `None` when filters (such as
-    /// BCJ) follow the codec: then only an exact, error-free decode is checked.
+    /// The stream the codec decodes; with BCJ2, the main one of its four.
+    pub main: Stream,
+    pub bcj2: Option<Box<Bcj2>>,
+    /// Applied in this order to the output of the codec (or of BCJ2).
+    pub filters: Vec<Filter>,
+    /// CRC-32 of the first `crc_len` bytes of the folder's output. `None`: the
+    /// archive stores none, then only an exact, error-free unpack is checked.
     pub crc: Option<u32>,
     pub crc_len: u64,
 }
 
 impl SevenZip {
-    /// The hashcat (-m 11600) / John the Ripper line.
+    /// One stored (Copy) block of `size` bytes behind AES, as in hashcat's examples.
+    #[cfg(test)]
+    pub fn stored(cycles: u8, salt: Vec<u8>, iv: [u8; 16], data: Vec<u8>, size: u64, crc: u32) -> SevenZip {
+        let main = Stream { iv: Some(iv), data, tail: None, aes_out: size, codec: Codec::Copy, decoded: size };
+        SevenZip { cycles, salt, main, bcj2: None, filters: vec![], crc: Some(crc), crc_len: size }
+    }
+
+    /// The hashcat (-m 11600) / John the Ripper line: for AES -> codec only.
     pub(crate) fn hash(&self) -> Option<String> {
-        let crc = self.crc?;
+        let (crc, m) = (self.crc?, &self.main);
+        let (iv, data_type) = (m.iv?, m.codec.hash_type()?);
+        if self.bcj2.is_some() || !self.filters.is_empty() || m.tail.is_some() {
+            return None;
+        }
         let mut s = format!(
-            "$7z${}${}${}${}${}${}${crc}${}${}${}",
-            self.codec.hash_type(),
+            "$7z${data_type}${}${}${}${}${}${crc}${}${}${}",
             self.cycles,
             self.salt.len(),
             hex(&self.salt),
             16,
-            hex(&self.iv),
-            self.data.len(),
-            self.aes_out,
-            hex(&self.data)
+            hex(&iv),
+            m.data.len(),
+            m.aes_out,
+            hex(&m.data)
         );
-        if self.codec != Codec::Copy {
-            s += &format!("${}${}", self.crc_len, hex(&self.codec.attributes()));
+        if m.codec != Codec::Copy {
+            s += &format!("${}${}", self.crc_len, hex(&m.codec.attributes()));
         }
         Some(s)
     }
@@ -177,7 +215,8 @@ struct Folder {
     coders: Vec<Coder>,
     /// (coder input stream, coder output stream feeding it)
     bind_pairs: Vec<(usize, usize)>,
-    pack_streams: usize,
+    /// The coder input stream each of the folder's pack streams feeds.
+    packed: Vec<usize>,
     /// One size per coder output stream, in coder order.
     unpack_sizes: Vec<u64>,
     crc: Option<u32>,
@@ -297,19 +336,23 @@ impl Streams {
         Ok(())
     }
 
-    /// File offset of the first pack stream of every folder.
-    fn folder_offsets(&self) -> Vec<(u64, u64)> {
+    /// File offset (from the archive's start) and size of each pack stream, per folder.
+    fn pack_streams(&self) -> Vec<Vec<(u64, u64)>> {
         let mut at = SIGNATURE_HEADER_LEN + self.pack_pos;
-        let mut stream = 0;
-        let mut out = vec![];
-        for f in &self.folders {
-            let size: u64 = self.pack_sizes.get(stream..stream + f.pack_streams).map(|s| s.iter().sum()).unwrap_or(0);
-            out.push((at, size));
+        let mut sizes = self.pack_sizes.iter();
+        let mut stream = |_| {
+            let size = sizes.next().copied().unwrap_or(0);
             at += size;
-            stream += f.pack_streams;
-        }
-        out
+            (at - size, size)
+        };
+        self.folders.iter().map(|f| f.packed.iter().map(&mut stream).collect()).collect()
     }
+}
+
+/// Where a coder's input comes from: a pack stream, or another coder (with its inputs).
+enum Node {
+    Pack(usize),
+    Coder(usize, Vec<Node>),
 }
 
 impl Folder {
@@ -332,60 +375,102 @@ impl Folder {
         let inputs: usize = coders.iter().map(|c| c.inputs).sum();
         let bind_pairs = (1..outputs).map(|_| Ok((c.size()?, c.size()?))).collect::<R<Vec<_>>>()?;
         let pack_streams = (inputs + 1).checked_sub(outputs).ok_or("corrupted 7z folder")?;
-        if pack_streams > 1 {
-            for _ in 0..pack_streams {
-                c.number()?;
-            }
-        }
-        Ok(Folder { coders, bind_pairs, pack_streams, ..Folder::default() })
+        let packed = if pack_streams == 1 {
+            vec![(0..inputs).find(|i| !bind_pairs.iter().any(|&(b, _)| b == *i)).ok_or("corrupted 7z folder")?]
+        } else {
+            (0..pack_streams).map(|_| c.size()).collect::<R<_>>()?
+        };
+        Ok(Folder { coders, bind_pairs, packed, ..Folder::default() })
+    }
+
+    fn first_input(&self, coder: usize) -> usize {
+        self.coders[..coder].iter().map(|c| c.inputs).sum()
+    }
+
+    fn first_output(&self, coder: usize) -> usize {
+        self.coders[..coder].iter().map(|c| c.outputs).sum()
     }
 
     /// The folder's final output: the one output stream no other coder reads.
-    fn output_size(&self) -> u64 {
-        let out = (0..self.unpack_sizes.len()).find(|o| !self.bind_pairs.iter().any(|&(_, b)| b == *o));
-        out.and_then(|o| self.unpack_sizes.get(o)).copied().unwrap_or(0)
+    fn main_output(&self) -> Option<usize> {
+        (0..self.unpack_sizes.len()).find(|o| !self.bind_pairs.iter().any(|&(_, b)| b == *o))
     }
 
-    /// Coder indices in decoding order, from the packed stream to the output.
-    /// Only for chains of one-input, one-output coders (for those, a coder's
-    /// stream indices equal its coder index).
-    fn decode_order(&self) -> Option<Vec<usize>> {
-        if self.coders.iter().any(|c| c.inputs != 1 || c.outputs != 1) {
+    fn output_size(&self) -> u64 {
+        self.main_output().and_then(|o| self.unpack_sizes.get(o)).copied().unwrap_or(0)
+    }
+
+    /// Output size of a one-output coder.
+    fn size_of(&self, coder: usize) -> Option<u64> {
+        self.unpack_sizes.get(self.first_output(coder)).copied()
+    }
+
+    /// The coder graph, from the final output back to the pack streams; only
+    /// coders with one output stream (all that 7-Zip's decoders have).
+    fn tree(&self) -> Option<Node> {
+        self.node(self.main_output()?, 0)
+    }
+
+    fn node(&self, output: usize, depth: usize) -> Option<Node> {
+        if depth > self.coders.len() {
             return None;
         }
-        let mut at = (0..self.coders.len()).find(|i| !self.bind_pairs.iter().any(|&(input, _)| input == *i))?;
-        let mut order = vec![at];
-        while let Some(&(next, _)) = self.bind_pairs.iter().find(|&&(_, output)| output == at) {
-            order.push(next);
-            at = next;
+        let c = (0..self.coders.len()).find(|&c| (self.first_output(c)..self.first_output(c) + self.coders[c].outputs).contains(&output))?;
+        if self.coders[c].outputs != 1 {
+            return None;
         }
-        (order.len() == self.coders.len()).then_some(order)
+        let first = self.first_input(c);
+        let inputs = (first..first + self.coders[c].inputs)
+            .map(|i| match self.bind_pairs.iter().find(|&&(input, _)| input == i) {
+                Some(&(_, o)) => self.node(o, depth + 1),
+                None => self.packed.iter().position(|&p| p == i).map(Node::Pack),
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Node::Coder(c, inputs))
     }
 
     fn is_encrypted(&self) -> bool {
         self.coders.iter().any(|c| c.method == METHOD_AES)
     }
 
+    /// The coders in decoding order, e.g. "AES-256 -> LZMA -> BCJ".
     fn method_names(&self) -> String {
-        let order = self.decode_order().unwrap_or_else(|| (0..self.coders.len()).collect());
-        order.iter().map(|&i| method_name(&self.coders[i].method)).collect::<Vec<_>>().join(" -> ")
+        match self.tree() {
+            Some(t) => self.describe(&t),
+            None => self.coders.iter().map(method_name).collect::<Vec<_>>().join(", "),
+        }
+    }
+
+    fn describe(&self, n: &Node) -> String {
+        let Node::Coder(c, inputs) = n else { return "packed".into() };
+        let name = method_name(&self.coders[*c]);
+        match inputs.as_slice() {
+            [Node::Pack(_)] => name,
+            [one] => format!("{} -> {name}", self.describe(one)),
+            many => format!("[{}] -> {name}", many.iter().map(|i| self.describe(i)).collect::<Vec<_>>().join(", ")),
+        }
     }
 }
 
-fn method_name(m: &[u8]) -> &'static str {
-    match m {
+fn method_name(c: &Coder) -> String {
+    let name = match c.method.as_slice() {
         METHOD_AES => "AES-256",
         METHOD_COPY => "Copy",
         METHOD_LZMA => "LZMA",
         METHOD_LZMA2 => "LZMA2",
         METHOD_DEFLATE => "Deflate",
+        METHOD_DEFLATE64 => "Deflate64",
         METHOD_PPMD => "PPMd",
         METHOD_BZIP2 => "BZip2",
-        [0x03, 0x03, 0x01, 0x03] => "BCJ",
-        [0x03, 0x03, 0x01, 0x1B] => "BCJ2",
-        [0x03] => "Delta",
-        _ => "unknown",
-    }
+        METHOD_BCJ2 => "BCJ2",
+        [0x0B] => "RISCV",
+        [0x04, 0xF7, 0x11, 0x01] => "Zstandard",
+        [0x04, 0xF7, 0x11, 0x02] => "Brotli",
+        [0x04, 0xF7, 0x11, 0x04] => "LZ4",
+        [0x06, 0xF1, ..] => "unknown cipher",
+        _ => return filter_of(c).map_or_else(|| format!("unknown method {}", hex(&c.method)), |f| f.name().into()),
+    };
+    name.into()
 }
 
 fn codec_of(coder: &Coder) -> Option<Codec> {
@@ -394,10 +479,34 @@ fn codec_of(coder: &Coder) -> Option<Codec> {
         METHOD_LZMA => Some(Codec::Lzma { props: coder.props.get(..5)?.try_into().ok()? }),
         METHOD_LZMA2 => Some(Codec::Lzma2 { dict: *coder.props.first()? }),
         METHOD_DEFLATE => Some(Codec::Deflate),
+        METHOD_DEFLATE64 => Some(Codec::Deflate64),
         METHOD_PPMD => Some(Codec::Ppmd { props: coder.props.get(..5)?.try_into().ok()? }),
         METHOD_BZIP2 => Some(Codec::Bzip2),
         _ => None,
     }
+}
+
+/// The filters 7-Zip can put after the compression (long and short method ids).
+fn filter_of(coder: &Coder) -> Option<Filter> {
+    let arch = match coder.method.as_slice() {
+        [0x03] => return Some(Filter::Delta { distance: *coder.props.first().unwrap_or(&0) as usize + 1 }),
+        [0x02, 0x03, 0x02] => return Some(Filter::Swap(2)),
+        [0x02, 0x03, 0x04] => return Some(Filter::Swap(4)),
+        [0x03, 0x03, 0x01, 0x03] | [0x04] => Arch::X86,
+        [0x03, 0x03, 0x02, 0x05] | [0x05] => Arch::Ppc,
+        [0x03, 0x03, 0x04, 0x01] | [0x06] => Arch::Ia64,
+        [0x03, 0x03, 0x05, 0x01] | [0x07] => Arch::Arm,
+        [0x03, 0x03, 0x07, 0x01] | [0x08] => Arch::Armt,
+        [0x03, 0x03, 0x08, 0x05] | [0x09] => Arch::Sparc,
+        [0x0A] => Arch::Arm64,
+        _ => return None,
+    };
+    // an optional start address
+    let start = match coder.props.as_slice() {
+        [] => 0,
+        p => u32::from_le_bytes(p.try_into().ok()?),
+    };
+    Some(Filter::Branch { arch, start })
 }
 
 // ------------------------------------------------------------------ decoding
@@ -422,6 +531,10 @@ pub fn decode(codec: Codec, input: &mut impl BufRead, decoded: u64, out: &mut im
             std::io::copy(&mut flate2::bufread::DeflateDecoder::new(input).take(decoded), out)?;
             Ok(())
         }
+        Codec::Deflate64 => {
+            std::io::copy(&mut deflate64::Deflate64Decoder::with_buffer(input).take(decoded), out)?;
+            Ok(())
+        }
         Codec::Ppmd { props } => {
             let mem = u32::from_le_bytes(props[1..].try_into().unwrap());
             let decoder = ppmd_rust::Ppmd7Decoder::new(input, props[0] as u32, mem).map_err(|e| std::io::Error::other(format!("{e:?}")))?;
@@ -438,27 +551,74 @@ pub fn decode(codec: Codec, input: &mut impl BufRead, decoded: u64, out: &mut im
 
 // ------------------------------------------------------------------ analysis
 
-/// The coders of an encrypted folder, if it is AES -> codec [-> filters].
-struct Chain {
-    codec: Codec,
-    aes_props: Vec<u8>,
+/// How one pack stream decodes: [AES ->] [codec].
+struct Part {
+    pack: usize,
+    aes: Option<Vec<u8>>,
     aes_out: u64,
+    codec: Codec,
     decoded: u64,
-    filtered: bool,
 }
 
-fn chain_of(f: &Folder) -> Option<Chain> {
-    let order = f.decode_order()?;
-    let aes = order[0];
-    if f.coders[aes].method != METHOD_AES {
-        return None;
+/// A folder the check can unpack: [BCJ2 of four parts | one part] -> filters.
+struct Plan {
+    main: Part,
+    /// The call, jump and range-coder parts, and BCJ2's output size.
+    bcj2: Option<([Part; 3], u64)>,
+    filters: Vec<Filter>,
+}
+
+impl Plan {
+    fn parts(&self) -> impl Iterator<Item = &Part> {
+        std::iter::once(&self.main).chain(self.bcj2.iter().flat_map(|(p, _)| p.iter()))
     }
-    let aes_out = *f.unpack_sizes.get(aes)?;
-    let (codec, decoded) = match order.get(1) {
-        Some(&i) => (codec_of(&f.coders[i])?, *f.unpack_sizes.get(i)?),
-        None => (Codec::Copy, aes_out),
+}
+
+fn part(f: &Folder, n: &Node, packs: &[(u64, u64)]) -> Option<Part> {
+    let (c, size, inputs) = match n {
+        Node::Pack(p) => {
+            let size = packs.get(*p)?.1;
+            return Some(Part { pack: *p, aes: None, aes_out: size, codec: Codec::Copy, decoded: size });
+        }
+        Node::Coder(c, inputs) => (&f.coders[*c], f.size_of(*c)?, inputs),
     };
-    Some(Chain { codec, aes_props: f.coders[aes].props.clone(), aes_out, decoded, filtered: order.len() > 2 })
+    match inputs.as_slice() {
+        [Node::Pack(p)] if c.method == METHOD_AES => Some(Part { pack: *p, aes: Some(c.props.clone()), aes_out: size, codec: Codec::Copy, decoded: size }),
+        [inner] => {
+            let codec = codec_of(c)?;
+            let mut part = part(f, inner, packs)?;
+            // one codec per stream
+            (part.codec == Codec::Copy).then(|| {
+                part.codec = codec;
+                part.decoded = size;
+                part
+            })
+        }
+        _ => None,
+    }
+}
+
+fn plan(f: &Folder, packs: &[(u64, u64)]) -> Option<Plan> {
+    let mut node = f.tree()?;
+    let mut filters = vec![];
+    while let Node::Coder(c, inputs) = &node
+        && inputs.len() == 1
+        && let Some(filter) = filter_of(&f.coders[*c])
+    {
+        filters.push(filter);
+        let Node::Coder(_, mut inputs) = node else { unreachable!() };
+        node = inputs.pop().unwrap();
+    }
+    filters.reverse();
+    let (main, bcj2) = match &node {
+        Node::Coder(c, inputs) if f.coders[*c].method == METHOD_BCJ2 => {
+            let parts: Vec<Part> = inputs.iter().map(|n| part(f, n, packs)).collect::<Option<_>>()?;
+            let [main, call, jump, rc]: [Part; 4] = parts.try_into().ok()?;
+            (main, Some(([call, jump, rc], f.size_of(*c)?)))
+        }
+        n => (part(f, n, packs)?, None),
+    };
+    Some(Plan { main, bcj2, filters })
 }
 
 /// (cycles, salt, iv) from the 7zAES coder properties.
@@ -477,7 +637,10 @@ fn aes_params(p: &[u8]) -> R<(u8, Vec<u8>, [u8; 16])> {
     Ok((cycles, salt, iv))
 }
 
-pub fn analyze(read_at: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>, start: u64) -> R<Target> {
+type ReadAt<'a> = dyn FnMut(u64, usize) -> R<Vec<u8>> + 'a;
+
+/// `path`: the archive, opened again for a stream too large to keep in memory.
+pub fn analyze(read_at: &mut ReadAt, start: u64, path: &Path) -> R<Target> {
     let sh = read_at(start, SIGNATURE_HEADER_LEN as usize)?;
     let next_off = u64::from_le_bytes(sh[12..20].try_into().unwrap());
     let next_len = u64::from_le_bytes(sh[20..28].try_into().unwrap());
@@ -489,31 +652,32 @@ pub fn analyze(read_at: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>, start: u64) ->
     let mut c = Cursor { b: &header, pos: 0 };
 
     match c.byte()? {
-        id::HEADER => from_header(&header[1..], read_at, base),
+        id::HEADER => from_header(&header[1..], read_at, base, path),
         id::ENCODED_HEADER => {
             let streams = Streams::read(&mut c)?;
             let folder = streams.folders.first().ok_or("corrupted 7z header")?;
-            let (offset, size) = streams.folder_offsets()[0];
+            let packs = &streams.pack_streams()[0];
             if folder.is_encrypted() {
-                let mut t = target_from(folder, &streams.files[0], read_at, base + offset, size)?;
+                let mut t = target_from(folder, &streams.files[0], read_at, base, packs, path)?;
                 t.details.insert(0, "Scope       : headers and file names encrypted (-mhe)".into());
                 return Ok(t);
             }
             // compressed, not encrypted: unpack it and read the real header
             let chain = folder.coders.first().and_then(codec_of).ok_or("unsupported 7z header compression")?;
+            let &(offset, size) = packs.first().ok_or("corrupted 7z header")?;
             let packed = read_at(base + offset, size as usize)?;
             let mut plain = vec![];
             decode(chain, &mut &packed[..], folder.output_size(), &mut plain).map_err(|e| format!("cannot unpack the 7z header: {e}"))?;
             if plain.first() != Some(&id::HEADER) {
                 return Err("corrupted 7z header".into());
             }
-            from_header(&plain[1..], read_at, base)
+            from_header(&plain[1..], read_at, base, path)
         }
         _ => Err("corrupted 7z header".into()),
     }
 }
 
-fn from_header(h: &[u8], read_at: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>, base: u64) -> R<Target> {
+fn from_header(h: &[u8], read_at: &mut ReadAt, base: u64, path: &Path) -> R<Target> {
     let mut c = Cursor { b: h, pos: 0 };
     let mut streams = Streams::default();
     let mut names: Vec<String> = vec![];
@@ -530,21 +694,23 @@ fn from_header(h: &[u8], read_at: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>, base
     }
     let with_data: Vec<&String> = names.iter().zip(empty.iter().chain(std::iter::repeat(&false))).filter(|(_, e)| !**e).map(|(n, _)| n).collect();
 
-    // the cheapest encrypted folder that can be checked
-    let offsets = streams.folder_offsets();
+    // the cheapest encrypted folder that can be checked, best one with a CRC
+    let packs = streams.pack_streams();
     let mut first_file = 0;
-    let mut best: Option<(usize, usize)> = None;
+    let mut best: Option<((bool, u64), usize, usize)> = None;
     for (i, f) in streams.folders.iter().enumerate() {
-        if f.is_encrypted() && chain_of(f).is_some() {
-            let better = best.is_none_or(|(b, _)| (chain_of(f).unwrap().filtered, offsets[i].1) < (chain_of(&streams.folders[b]).unwrap().filtered, offsets[b].1));
-            if better {
-                best = Some((i, first_file));
+        let files = streams.files.get(i).map(|v| v.as_slice()).unwrap_or_default();
+        if f.is_encrypted() && plan(f, &packs[i]).is_some() {
+            let no_crc = f.crc.is_none() && files.first().is_none_or(|&(_, crc)| crc.is_none());
+            let cost = (no_crc, packs[i].iter().map(|p| p.1).sum());
+            if best.is_none_or(|(b, ..)| cost < b) {
+                best = Some((cost, i, first_file));
             }
         }
-        first_file += streams.files.get(i).map(|v| v.len()).unwrap_or(0);
+        first_file += files.len();
     }
 
-    let Some((i, file)) = best else {
+    let Some((_, i, file)) = best else {
         if streams.folders.iter().any(|f| f.is_encrypted()) {
             let mut t = Target::new("7z", "7-Zip AES-256");
             let chains: Vec<String> = streams.folders.iter().filter(|f| f.is_encrypted()).map(|f| f.method_names()).collect();
@@ -554,9 +720,7 @@ fn from_header(h: &[u8], read_at: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>, base
         }
         return Ok(Target::plain("7z"));
     };
-    let folder = &streams.folders[i];
-    let (offset, size) = offsets[i];
-    let mut t = target_from(folder, &streams.files[i], read_at, base + offset, size)?;
+    let mut t = target_from(&streams.folders[i], &streams.files[i], read_at, base, &packs[i], path)?;
     t.details.insert(0, "Scope       : only file contents encrypted (names in clear)".into());
     if let Some(name) = with_data.get(file) {
         let others = streams.files[i].len().saturating_sub(1);
@@ -566,54 +730,69 @@ fn from_header(h: &[u8], read_at: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>, base
     Ok(t)
 }
 
-fn target_from(
-    folder: &Folder,
-    files: &[(u64, Option<u32>)],
-    read_at: &mut dyn FnMut(u64, usize) -> R<Vec<u8>>,
-    offset: u64,
-    size: u64,
-) -> R<Target> {
+/// `packs`: the folder's pack streams, offsets relative to `base`.
+fn target_from(folder: &Folder, files: &[(u64, Option<u32>)], read_at: &mut ReadAt, base: u64, packs: &[(u64, u64)], path: &Path) -> R<Target> {
     let mut t = Target::new("7z", "7-Zip AES-256 (CBC), key: SHA-256 × 2^cycles");
     t.details.push(format!("Coders      : {}", folder.method_names()));
-    let Some(chain) = chain_of(folder) else {
+    let Some(plan) = plan(folder, packs) else {
         t.note = Some("this 7z coder chain is not supported".into());
         return Ok(t);
     };
-    let (cycles, salt, iv) = aes_params(&chain.aes_props)?;
-    if size > MAX_TEST_STREAM {
-        t.note = Some("the smallest encrypted block is larger than 64 MB - unsupported".into());
+    // one key for the whole folder: every AES coder with the same salt and cycles
+    let keys = plan.parts().filter_map(|p| p.aes.as_deref()).map(aes_params).collect::<R<Vec<_>>>()?;
+    let Some((cycles, salt, _)) = keys.first().cloned() else {
+        t.note = Some("this 7z coder chain is not supported".into());
+        return Ok(t);
+    };
+    if keys.iter().any(|(c, s, _)| (*c, s) != (cycles, &salt)) {
+        t.note = Some("the AES coders of this 7z block use different keys - not supported".into());
         return Ok(t);
     }
-    // filters after the codec change the bytes the CRC covers: then only an exact decode can be checked
-    let (crc, crc_len) = match (chain.filtered, folder.crc, files.first()) {
-        (true, _, _) => (None, chain.decoded),
-        (false, Some(crc), _) => (Some(crc), chain.decoded),
-        (false, None, Some(&(len, Some(crc)))) => (Some(crc), len),
-        _ => (None, chain.decoded),
+    let mut file = None;
+    let mut stream = |p: &Part| -> R<Stream> {
+        let (offset, size) = *packs.get(p.pack).ok_or("corrupted 7z header")?;
+        let offset = base + offset;
+        let keep = size.min(in_memory_limit());
+        let data = read_at(offset, keep as usize)?;
+        let tail = if keep < size {
+            if file.is_none() {
+                file = Some(Arc::new(std::fs::File::open(path).map_err(|e| format!("cannot open file: {e}"))?));
+            }
+            let end = read_at(offset + size - 32, 32)?.try_into().unwrap();
+            Some(Tail { file: file.clone().unwrap(), offset: offset + keep, len: size - keep, end })
+        } else {
+            None
+        };
+        let iv = p.aes.as_deref().map(aes_params).transpose()?.map(|k| k.2);
+        Ok(Stream { iv, data, tail, aes_out: p.aes_out, codec: p.codec, decoded: p.decoded })
     };
-    let sz = SevenZip {
-        cycles,
-        salt,
-        iv,
-        data: read_at(offset, size as usize)?,
-        aes_out: chain.aes_out,
-        codec: chain.codec,
-        decoded: chain.decoded,
-        crc,
-        crc_len,
+    let main = stream(&plan.main)?;
+    let bcj2 = match &plan.bcj2 {
+        Some((sides, size)) => Some(Box::new(Bcj2 { sides: [stream(&sides[0])?, stream(&sides[1])?, stream(&sides[2])?], size: *size })),
+        None => None,
     };
+    let out = folder.output_size();
+    let (crc, crc_len) = match (folder.crc, files.first()) {
+        (Some(crc), _) => (Some(crc), out),
+        (None, Some(&(len, Some(crc)))) => (Some(crc), len),
+        _ => (None, out),
+    };
+    let sz = SevenZip { cycles, salt, main, bcj2, filters: plan.filters, crc, crc_len };
+    let packed: u64 = packs.iter().map(|p| p.1).sum();
     t.method = format!("7-Zip AES-256 (CBC), key: SHA-256 × 2^{cycles} = {}", crate::log::num(1u128 << cycles));
-    t.details.push(format!("Test block  : {} B encrypted, {} B decoded", sz.data.len(), sz.decoded));
+    t.details.push(format!("Test block  : {packed} B encrypted, {out} B decoded"));
     if !sz.salt.is_empty() {
         t.details.push(format!("Salt        : {}", hex(&sz.salt)));
     }
-    t.details.push(format!("IV          : {}", hex(&sz.iv)));
+    if let Some(iv) = sz.main.iv {
+        t.details.push(format!("IV          : {}", hex(&iv)));
+    }
     match sz.crc {
         Some(crc) => t.details.push(format!("CRC32       : {crc:08x} (of the first {} B)", sz.crc_len)),
-        None => t.note = Some("a filter (e.g. BCJ for executables) follows the compression, so matches are checked by an exact unpack only and reported as possible passwords; hashcat cannot use this hash".into()),
+        None => t.note = Some("this 7z block stores no CRC, so matches are checked by an exact unpack only and reported as possible passwords".into()),
     }
     t.hash = sz.hash();
-    t.hashcat_mode = Some(11600);
+    t.hashcat_mode = t.hash.as_ref().map(|_| 11600);
     t.kind = Some(Kind::SevenZip(Box::new(sz)));
     Ok(t)
 }
@@ -688,5 +867,101 @@ mod tests {
         let mut bz = bzip2::write::BzEncoder::new(vec![], bzip2::Compression::default());
         bz.write_all(&plain).unwrap();
         roundtrip(Codec::Bzip2, bz.finish().unwrap(), &plain);
+    }
+
+    // Archives made by 7-Zip 21.01 from synthetic machine-code-like bytes
+    // (branches of every CPU the filters know), password "dcba", e.g.
+    // 7z a -pdcba -m0=ARM -m1=LZMA:d16 arm.7z code.bin
+    // BCJ2: -m0=BCJ2 -m1=LZMA:d16 -m2=LZMA:d16 -m3=LZMA:d16 -mb0:1 -mb0s1:2 -mb0s2:3
+    // (bcj2_solid: LZMA2 main stream, two files, so only the first one's CRC is checked);
+    // Delta: -m0=Delta:4 -m1=LZMA2:d16; deflate64: -m0=Deflate64 on 72 KB of repeats.
+    const FIXTURES: [(&str, &str); 11] = [
+        ("bcj.7z", "AES-256 -> LZMA -> BCJ"),
+        ("arm.7z", "AES-256 -> LZMA -> ARM"),
+        ("armt.7z", "AES-256 -> LZMA -> ARMT"),
+        ("ppc.7z", "AES-256 -> LZMA -> PPC"),
+        ("sparc.7z", "AES-256 -> LZMA -> SPARC"),
+        ("ia64.7z", "AES-256 -> LZMA -> IA64"),
+        ("swap4.7z", "AES-256 -> LZMA -> Swap4"),
+        ("delta.7z", "AES-256 -> LZMA2 -> Delta"),
+        ("bcj2.7z", "[AES-256 -> LZMA, AES-256 -> LZMA, AES-256 -> LZMA, AES-256] -> BCJ2"),
+        ("bcj2_solid.7z", "[AES-256 -> LZMA2, AES-256 -> LZMA, AES-256 -> LZMA, AES-256] -> BCJ2"),
+        ("deflate64.7z", "AES-256 -> Deflate64"),
+    ];
+
+    fn fixture(name: &str) -> Target {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/7z").join(name);
+        crate::archive::analyze(&path, crate::archive::Options { trust_extensions: true }).unwrap()
+    }
+
+    fn sevenzip(t: &Target) -> &SevenZip {
+        match &t.kind {
+            Some(Kind::SevenZip(sz)) => sz,
+            _ => panic!("not a 7z target: {:?}", t.note),
+        }
+    }
+
+    #[test]
+    fn filtered_7zip_blocks_are_checked_by_their_crc() {
+        for (name, coders) in FIXTURES {
+            let t = fixture(name);
+            assert!(t.details.iter().any(|d| d.ends_with(coders)), "{name}: {:?}", t.details);
+            assert_eq!(t.note, None, "{name}");
+            let kind = t.kind.as_ref().unwrap();
+            assert!(sevenzip(&t).crc.is_some() && crate::check::match_is_conclusive(kind), "{name}");
+            assert!(crate::check::check(kind, b"dcba"), "{name}");
+            assert!(!crate::check::check(kind, b"dcbb"), "{name}");
+        }
+        // solid: the first file (6016 B) of the 7516 B block is enough
+        assert_eq!(sevenzip(&fixture("bcj2_solid.7z")).crc_len, 6016);
+    }
+
+    /// The fixtures exercise the filters: without them the CRC fails.
+    #[test]
+    fn fixtures_need_their_filters() {
+        for (name, _) in &FIXTURES[..8] {
+            let Some(Kind::SevenZip(mut sz)) = fixture(name).kind else { panic!("{name}") };
+            let key = crate::kdf::sevenzip_kdf(b"dcba", &sz.salt, sz.cycles);
+            assert!(key_matches(&sz, &key), "{name}");
+            assert_eq!(sz.filters.len(), 1, "{name}");
+            sz.filters.clear();
+            assert!(!key_matches(&sz, &key), "{name}");
+        }
+    }
+
+    #[test]
+    fn large_streams_are_read_from_the_archive() {
+        IN_MEMORY.with(|c| c.set(64));
+        for name in ["bcj.7z", "bcj2.7z", "deflate64.7z"] {
+            let t = fixture(name);
+            let sz = sevenzip(&t);
+            assert!(sz.main.tail.is_some() && sz.main.data.len() == 64, "{name}");
+            assert!(t.hash.is_none());
+            let kind = t.kind.as_ref().unwrap();
+            assert!(crate::check::check(kind, b"dcba"), "{name}");
+            assert!(!crate::check::check(kind, b"dcbb"), "{name}");
+        }
+        IN_MEMORY.with(|c| c.set(MAX_IN_MEMORY));
+    }
+
+    /// The GPU derives the keys, the CPU confirms them through the filters.
+    #[test]
+    #[ignore]
+    fn gpu_finds_7z_behind_filters() {
+        use crate::state::{Control, Outcome};
+        let mask = crate::candidates::Mask { charset: b"abcd".to_vec(), min: 1, max: 4 };
+        let apis: Vec<_> = [crate::gpu::Api::Cuda, crate::gpu::Api::Opencl].into_iter().filter(|&a| crate::gpu::available(a)).collect();
+        assert!(!apis.is_empty(), "no GPU API available");
+        for api in apis {
+            for name in ["bcj.7z", "bcj2_solid.7z", "deflate64.7z"] {
+                let t = fixture(name);
+                let kind = t.kind.as_ref().unwrap();
+                assert_eq!(crate::gpu::unsupported_reason(kind, &mask), None, "{name}");
+                match crate::gpu::run_mask(kind, &mask, api, &Control::default(), None).unwrap() {
+                    Outcome::Found(pw) => assert_eq!(pw, "dcba", "{api:?} {name}"),
+                    _ => panic!("{api:?} {name}: not found"),
+                }
+            }
+        }
     }
 }

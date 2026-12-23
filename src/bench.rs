@@ -176,17 +176,7 @@ mod targets {
             prev = block.into();
             data.extend_from_slice(&block);
         }
-        Kind::SevenZip(Box::new(crate::sevenzip::SevenZip {
-            cycles,
-            salt: vec![],
-            iv,
-            data,
-            aes_out: plain.len() as u64,
-            codec: crate::sevenzip::Codec::Copy,
-            decoded: plain.len() as u64,
-            crc: Some(crc32fast::hash(&plain)),
-            crc_len: plain.len() as u64,
-        }))
+        Kind::SevenZip(Box::new(crate::sevenzip::SevenZip::stored(cycles, vec![], iv, data, plain.len() as u64, crc32fast::hash(&plain))))
     }
 
     /// A stored 4000-byte file, AES-128-CBC with the RAR 3.x key and IV.
@@ -444,17 +434,8 @@ fn hashcat_example_hashes_verify() {
         auth: unhex("36b85538918416712640").try_into().unwrap(),
     };
     // $7z$0$14$0$$11$33363437353138333138300000000000$2365089182$16$12$d00321533b483f54a523f624a5f63269
-    let sevenzip = Kind::SevenZip(Box::new(crate::sevenzip::SevenZip {
-        cycles: 14,
-        salt: vec![],
-        iv: unhex("33363437353138333138300000000000").try_into().unwrap(),
-        data: unhex("d00321533b483f54a523f624a5f63269"),
-        aes_out: 12,
-        codec: crate::sevenzip::Codec::Copy,
-        decoded: 12,
-        crc: Some(2365089182),
-        crc_len: 12,
-    }));
+    let iv = unhex("33363437353138333138300000000000").try_into().unwrap();
+    let sevenzip = Kind::SevenZip(Box::new(crate::sevenzip::SevenZip::stored(14, vec![], iv, unhex("d00321533b483f54a523f624a5f63269"), 12, 2365089182)));
     for kind in [rar3_file, rar5, rar3_hp, zip_aes, sevenzip] {
         assert!(crate::check::check(&kind, b"hashcat"));
         assert!(!crate::check::check(&kind, b"hashcaT"));

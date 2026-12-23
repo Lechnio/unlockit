@@ -11,6 +11,7 @@ clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12040"] }
 ctrlc = "3"
+deflate64 = "0.1"
 flate2 = "1"
 hmac = "0.12"
 lzma-rs = "0.3.0"

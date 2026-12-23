@@ -40,8 +40,8 @@ pub fn shown(kind: &Kind, found: &[u8]) -> String {
 
 /// Does a match prove the password? A stored (or unknown-method) ZipCrypto
 /// file without a known header is verified only by check bytes and CRC-32, about 40 bits, so in a
-/// keyspace past ~10^12 wrong passwords match too. A 7z block whose CRC sits
-/// behind a filter (such as BCJ) is verified by an exact unpack only.
+/// keyspace past ~10^12 wrong passwords match too. A 7z block that stores no
+/// CRC is verified by an exact unpack only.
 pub fn match_is_conclusive(kind: &Kind) -> bool {
     match kind {
         // a known file header adds 24+ bits to the check byte and the CRC
@@ -187,106 +187,10 @@ fn zip_aes(pw: &[u8], salt: &[u8], klen: usize, verifier: &[u8; 2], enc: &[u8], 
 // ------------------------------------------------------------------ 7-Zip
 
 /// The part of a 7z check that follows the (expensive) key derivation; the
-/// GPU derives the key and leaves this to the CPU.
+/// GPU derives the key and leaves this to the CPU. Decrypts and unpacks only
+/// as much as the CRC needs (see `crate::sevenzip::key_matches`).
 pub fn sevenzip_key_matches(sz: &SevenZip, key: &[u8; 32]) -> bool {
-    let cipher = aes::Aes256::new(&(*key).into());
-    if !padding_is_valid(sz, &cipher) {
-        return false;
-    }
-    let mut input = CbcReader { cipher, prev: sz.iv, data: &sz.data, at: 0, left: sz.aes_out as usize, buf: vec![], pos: 0, chunk: 64 };
-    let mut sink = CrcSink { hasher: crc32fast::Hasher::new(), written: 0, limit: sz.crc_len };
-    let decoded = crate::sevenzip::decode(sz.codec, &mut input, sz.decoded, &mut sink);
-    match sz.crc {
-        Some(crc) => sink.written == sz.crc_len && sink.hasher.finalize() == crc,
-        None => decoded.is_ok() && sink.written == sz.decoded,
-    }
-}
-
-/// The rest of the last AES block is padding: zeros from 7-Zip itself,
-/// PKCS#7-style from some other writers (hashcat's example). A cheap test of
-/// the last block alone; anything else cannot be the right key.
-fn padding_is_valid(sz: &SevenZip, cipher: &aes::Aes256) -> bool {
-    let pad = sz.data.len().saturating_sub(sz.aes_out as usize);
-    if pad == 0 || pad >= 16 || sz.data.len() < 16 {
-        return true;
-    }
-    let n = sz.data.len();
-    let mut block = *aes::Block::from_slice(&sz.data[n - 16..]);
-    cipher.decrypt_block(&mut block);
-    let prev = if n >= 32 { &sz.data[n - 32..n - 16] } else { &sz.iv[..] };
-    let mut padding = block.iter().zip(prev).skip(16 - pad).map(|(b, p)| b ^ p);
-    let first = padding.next().unwrap_or(0);
-    (first == 0 || first as usize == pad) && padding.all(|b| b == first)
-}
-
-/// AES-256-CBC decryption on demand, in chunks that start small and grow.
-struct CbcReader<'a> {
-    cipher: aes::Aes256,
-    prev: [u8; 16],
-    data: &'a [u8],
-    at: usize,
-    /// Plaintext bytes still to deliver (the padding is never delivered).
-    left: usize,
-    buf: Vec<u8>,
-    pos: usize,
-    chunk: usize,
-}
-
-impl std::io::Read for CbcReader<'_> {
-    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-        let available = std::io::BufRead::fill_buf(self)?;
-        let n = available.len().min(out.len());
-        out[..n].copy_from_slice(&available[..n]);
-        std::io::BufRead::consume(self, n);
-        Ok(n)
-    }
-}
-
-impl std::io::BufRead for CbcReader<'_> {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        if self.pos == self.buf.len() && self.left > 0 {
-            let take = self.chunk.min((self.data.len() - self.at) / 16 * 16);
-            self.buf.clear();
-            for c in self.data[self.at..self.at + take].as_chunks::<16>().0 {
-                let mut block = aes::Block::from(*c);
-                self.cipher.decrypt_block(&mut block);
-                block.iter_mut().zip(self.prev).for_each(|(b, p)| *b ^= p);
-                self.prev = *c;
-                self.buf.extend_from_slice(&block);
-            }
-            self.buf.truncate(self.left.min(self.buf.len()));
-            self.left -= self.buf.len();
-            self.at += take;
-            self.pos = 0;
-            self.chunk = (self.chunk * 4).min(DECRYPT_CHUNK);
-        }
-        Ok(&self.buf[self.pos..])
-    }
-    fn consume(&mut self, n: usize) {
-        self.pos += n;
-    }
-}
-
-/// CRC-32 of the first `limit` bytes written; refuses more, which stops the decoder early.
-struct CrcSink {
-    hasher: crc32fast::Hasher,
-    written: u64,
-    limit: u64,
-}
-
-impl std::io::Write for CrcSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let take = buf.len().min((self.limit - self.written) as usize);
-        if take == 0 && !buf.is_empty() {
-            return Err(std::io::Error::other("enough data for the CRC"));
-        }
-        self.hasher.update(&buf[..take]);
-        self.written += take as u64;
-        Ok(take)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    crate::sevenzip::key_matches(sz, key)
 }
 
 // ------------------------------------------------------------------ ZipCrypto
