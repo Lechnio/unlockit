@@ -82,7 +82,7 @@ fn export_hashcat_hashes() {
                 (13600, format!("$zip2$*0*{strength}*0*{}*{}*{:x}*{}*{}*$/zip2$", hex(salt), hex(verifier), enc.len(), hex(enc), hex(auth)))
             }
             Kind::SevenZip(sz) => (11600, sz.hash().unwrap()),
-            Kind::ZipCrypto { .. } | Kind::Pdf(_) | Kind::PdfKey(_) => continue,
+            Kind::ZipCrypto { .. } | Kind::ZipSes(_) | Kind::Pdf(_) | Kind::PdfKey(_) => continue,
         };
         std::fs::write(dir.join(format!("{name}.{mode}.hash")), hash + "\n").unwrap();
     }
@@ -259,7 +259,7 @@ mod targets {
             })
             .collect();
         let method = if deflate { 8 } else { 0 };
-        let file = ZcFile { data, check_byte: (crc >> 24) as u8, crc, method, unp_size: plain.len() as u64, known_start: vec![] };
+        let file = ZcFile { data, check_byte: (crc >> 24) as u8, crc, method, flags: 1, unp_size: plain.len() as u64, known_start: vec![] };
         Kind::ZipCrypto { files: vec![file] }
     }
 

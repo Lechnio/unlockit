@@ -1,6 +1,7 @@
 // Author: Lechnio (https://github.com/Lechnio)
 //! Exact password checking on the CPU (also used to confirm hits from the GPU).
 
+use crate::archive::zip_methods;
 use crate::archive::{Kind, ZcFile};
 use crate::kdf::{SHA1, SHA256, rar3_kdf, sevenzip_kdf};
 use crate::sevenzip::SevenZip;
@@ -22,6 +23,7 @@ pub fn cpu_batch(kind: &Kind) -> u64 {
         Kind::Rar5 { .. } => 32,
         Kind::Rar3Hp { .. } | Kind::Rar3File { .. } => 4,
         Kind::ZipAes { .. } => 2048,
+        Kind::ZipSes(_) => 1 << 14,
         Kind::ZipCrypto { .. } => 1 << 16,
         Kind::SevenZip(_) => 2,
         Kind::Pdf(p) => p.cpu_batch(),
@@ -38,14 +40,18 @@ pub fn shown(kind: &Kind, found: &[u8]) -> String {
     }
 }
 
-/// Does a match prove the password? A stored (or unknown-method) ZipCrypto
-/// file without a known header is verified only by check bytes and CRC-32, about 40 bits, so in a
+/// Does a match prove the password? A stored ZipCrypto file without a known
+/// header is verified only by check bytes and CRC-32, about 40 bits (a file of
+/// a method that cannot be unpacked, by its check bytes alone), so in a
 /// keyspace past ~10^12 wrong passwords match too. A 7z block that stores no
 /// CRC is verified by an exact unpack only.
 pub fn match_is_conclusive(kind: &Kind) -> bool {
     match kind {
         // a known file header adds 24+ bits to the check byte and the CRC
-        Kind::ZipCrypto { files } => files[0].method == 8 || !files[0].known_start.is_empty(),
+        Kind::ZipCrypto { files } => {
+            let m = files[0].method;
+            (m != zip_methods::STORED && zip_methods::can_unpack(m)) || !files[0].known_start.is_empty()
+        }
         Kind::SevenZip(sz) => sz.crc.is_some(),
         _ => true,
     }
@@ -106,6 +112,7 @@ pub fn check(kind: &Kind, pw: &[u8]) -> bool {
         }
         Kind::ZipAes { salt, klen, verifier, enc, auth } => zip_aes(pw, salt, *klen, verifier, enc, auth),
         Kind::ZipCrypto { files } => zipcrypto(files, pw),
+        Kind::ZipSes(ses) => ses.check(pw),
         Kind::SevenZip(sz) => sevenzip_key_matches(sz, &sevenzip_kdf(pw, &sz.salt, sz.cycles)),
         Kind::Pdf(p) => p.check(pw),
         Kind::PdfKey(p) => p.key_check(pw),
@@ -286,9 +293,64 @@ fn zipcrypto(files: &[ZcFile], pw: &[u8]) -> bool {
             let probe = &mut probe[..body.len().min(DEFLATE_PROBE_LEN)];
             let mut k = test_keys;
             probe.iter_mut().zip(body).for_each(|(p, &c)| *p = k.dec(c));
-            deflate_plausible(probe, test.unp_size) && inflates_to(test_keys, body, test.unp_size, test.crc)
+            deflate_plausible(probe, test.unp_size, false) && inflates_to(test_keys, body, test.unp_size, test.crc)
+        }
+        m if zip_methods::can_unpack(m) => {
+            // the method's known header bits (and Deflate64's block structure), then the full unpack
+            let mut start = [0u8; DEFLATE_PROBE_LEN];
+            let start = &mut start[..body.len().min(DEFLATE_PROBE_LEN)];
+            let mut k = test_keys;
+            start.iter_mut().zip(body).for_each(|(p, &c)| *p = k.dec(c));
+            zip_methods::probe_matches(&zip_methods::probe(m, test.unp_size), start)
+                && (m != zip_methods::DEFLATE64 || deflate_plausible(start, test.unp_size, true))
+                && zip_methods::unpacks_to(m, test.flags, ZcReader::new(test_keys, body), test.unp_size, test.crc)
         }
         _ => true, // unknown compression: only the check bytes remain
+    }
+}
+
+/// A ZipCrypto file's data, decrypted as it is read, in chunks that start
+/// small and grow (a wrong key usually breaks the stream in its first bytes).
+struct ZcReader<'a> {
+    keys: ZKeys,
+    body: &'a [u8],
+    at: usize,
+    buf: [u8; DECRYPT_CHUNK],
+    len: usize,
+    pos: usize,
+    chunk: usize,
+}
+
+impl<'a> ZcReader<'a> {
+    fn new(keys: ZKeys, body: &'a [u8]) -> Self {
+        ZcReader { keys, body, at: 0, buf: [0; DECRYPT_CHUNK], len: 0, pos: 0, chunk: 64 }
+    }
+}
+
+impl std::io::Read for ZcReader<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let available = std::io::BufRead::fill_buf(self)?;
+        let n = available.len().min(out.len());
+        out[..n].copy_from_slice(&available[..n]);
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for ZcReader<'_> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos == self.len && self.at < self.body.len() {
+            let take = self.chunk.min(self.body.len() - self.at);
+            for (p, &c) in self.buf[..take].iter_mut().zip(&self.body[self.at..]) {
+                *p = self.keys.dec(c);
+            }
+            (self.at, self.len, self.pos) = (self.at + take, take, 0);
+            self.chunk = (self.chunk * 4).min(DECRYPT_CHUNK);
+        }
+        Ok(&self.buf[self.pos..self.len])
+    }
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
     }
 }
 
@@ -353,14 +415,14 @@ const DBASE: [u32; 30] = [
 ];
 const DEXT: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
 
-/// Fast filter: does the start of the stream look like valid deflate.
-/// Running out of input counts as plausible.
-pub fn deflate_plausible(b: &[u8], unp: u64) -> bool {
+/// Fast filter: does the start of the stream look like valid deflate (or
+/// Deflate64). Running out of input counts as plausible.
+pub fn deflate_plausible(b: &[u8], unp: u64, deflate64: bool) -> bool {
     if b.len() >= 5 && (b[0] >> 1) & 3 == 0 {
         return stored_block_plausible(b, unp);
     }
     let mut bits = Bits { b, pos: 0 };
-    deflate_block_plausible(&mut bits, unp).unwrap_or(true)
+    deflate_block_plausible(&mut bits, unp, deflate64).unwrap_or(true)
 }
 
 /// A stored block's LEN and NLEN must be each other's complement.
@@ -395,16 +457,17 @@ impl Bits<'_> {
     }
 }
 
-fn deflate_block_plausible(bits: &mut Bits, unp: u64) -> Option<bool> {
+fn deflate_block_plausible(bits: &mut Bits, unp: u64, deflate64: bool) -> Option<bool> {
     let is_final = bits.get(1)? == 1;
     match bits.get(2)? {
         0 => None,
-        1 => Some(fixed_huffman_plausible(bits, is_final, unp)?),
+        1 => Some(fixed_huffman_plausible(bits, is_final, unp, deflate64)?),
         2 => {
             let hlit = bits.get(5)?;
             let hdist = bits.get(5)?;
             let hclen = bits.get(4)?;
-            if hlit > 29 || hdist > 29 {
+            // Deflate64 has 32 distance codes
+            if hlit > 29 || (hdist > 29 && !deflate64) {
                 return Some(false);
             }
             // The code-length code must be complete: its Kraft sum is exactly 1 (= 128/128).
@@ -421,7 +484,7 @@ fn deflate_block_plausible(bits: &mut Bits, unp: u64) -> Option<bool> {
     }
 }
 
-fn fixed_huffman_plausible(bits: &mut Bits, is_final: bool, unp: u64) -> Option<bool> {
+fn fixed_huffman_plausible(bits: &mut Bits, is_final: bool, unp: u64, deflate64: bool) -> Option<bool> {
     let mut out = 0u64;
     loop {
         let mut code = bits.get_msb(7)?;
@@ -444,12 +507,14 @@ fn fixed_huffman_plausible(bits: &mut Bits, is_final: bool, unp: u64) -> Option<
             286.. => return Some(false),
             _ => {
                 let li = (sym - 257) as usize;
-                let len = LBASE[li] + bits.get(LEXT[li])?;
+                // Deflate64: length code 285 = 3 + 16 extra bits, distance codes 30 and 31
+                let len = if li == 28 && deflate64 { 3 + bits.get(16)? } else { LBASE[li] + bits.get(LEXT[li])? };
                 let dc = bits.get_msb(5)? as usize;
-                if dc >= DBASE.len() {
-                    return Some(false);
-                }
-                let dist = DBASE[dc] + bits.get(DEXT[dc])?;
+                let dist = match dc {
+                    0..30 => DBASE[dc] + bits.get(DEXT[dc])?,
+                    30 | 31 if deflate64 => 32769 + (dc as u32 - 30) * 16384 + bits.get(14)?,
+                    _ => return Some(false),
+                };
                 if dist as u64 > out {
                     return Some(false);
                 }

@@ -5,12 +5,19 @@
 //! - `rar5`, `rar4`, `zip`: one parser per format (7z lives in `crate::sevenzip`)
 //! - `zip_writer`: the decrypted copy written after the ZipCrypto attack
 
+mod deflate64;
 mod rar4;
 mod rar5;
 mod zip;
+mod zip_legacy;
+pub mod zip_methods;
+mod zip_ses;
+#[cfg(test)]
+mod zip_tests;
 mod zip_writer;
 
 pub use zip::{AttackPlan, EncryptedEntry, first_entry_data, zipcrypto_entry};
+pub use zip_ses::Ses;
 pub use zip_writer::write_decrypted_zip;
 
 use crate::signatures::Signature;
@@ -28,6 +35,8 @@ pub struct ZcFile {
     pub check_byte: u8,
     pub crc: u32,
     pub method: u16,
+    /// The general purpose flags (Implode's window and trees).
+    pub flags: u16,
     pub unp_size: u64,
     /// The header this (stored) file is assumed to start with (see `Options`).
     pub known_start: Vec<u8>,
@@ -49,6 +58,8 @@ pub enum Kind {
     Rar3File { salt: [u8; 8], data: Vec<u8>, crc: u32, unp_size: u64, known_start: Vec<u8> },
     ZipCrypto { files: Vec<ZcFile> },
     ZipAes { salt: Vec<u8>, klen: usize, verifier: [u8; 2], enc: Vec<u8>, auth: [u8; 10] },
+    /// PKWARE Strong Encryption with a password.
+    ZipSes(Box<Ses>),
     SevenZip(Box<crate::sevenzip::SevenZip>),
     Pdf(Box<crate::pdf::Pdf>),
     /// A 40-bit PDF whose file key itself is searched: the candidates are keys, not passwords.

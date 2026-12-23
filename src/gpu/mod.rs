@@ -32,9 +32,6 @@ use worker::{Worker, WorkerCtx};
 
 type R<T> = Result<T, String>;
 
-const ZIP_STORED: u16 = 0;
-const ZIP_DEFLATED: u16 = 8;
-
 /// Which GPU API to use.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, clap::ValueEnum)]
 pub enum Api {
@@ -55,8 +52,8 @@ pub fn unsupported_reason(kind: &Kind, mask: &Mask) -> Option<&'static str> {
         }
         Kind::Pdf(_) | Kind::PdfKey(_) => None,
         Kind::Rar5 { .. } | Kind::ZipAes { .. } => None,
-        Kind::ZipCrypto { files } if matches!(files[0].method, ZIP_STORED | ZIP_DEFLATED) => None,
-        Kind::ZipCrypto { .. } => Some("the test file uses a compression method only the CPU can check"),
+        Kind::ZipCrypto { files } => zipcrypto_unsupported(files),
+        Kind::ZipSes(_) => Some("PKWARE Strong Encryption is checked on the CPU"),
         Kind::Rar3Hp { .. } | Kind::Rar3File { .. } | Kind::SevenZip(_) if !mask.charset.is_ascii() => {
             Some("the kernel converts the password to UTF-16 for ASCII only")
         }
@@ -67,6 +64,26 @@ pub fn unsupported_reason(kind: &Kind, mask: &Mask) -> Option<&'static str> {
             Some("unusual 7z key derivation settings")
         }
         Kind::Rar3Hp { .. } | Kind::Rar3File { .. } | Kind::SevenZip(_) => None,
+    }
+}
+
+/// The GPU filters a ZipCrypto test file by its check bytes and its method's
+/// stream start; the CPU unpacks what passes, which it can do for only so many.
+fn zipcrypto_unsupported(files: &[crate::archive::ZcFile]) -> Option<&'static str> {
+    use crate::archive::zip_methods::{GpuFilter, gpu_filter, probe};
+    let test = &files[0];
+    match gpu_filter(test.method) {
+        GpuFilter::Stored | GpuFilter::Deflate { .. } => None,
+        GpuFilter::Probe { .. } if test.data.len() < formats::HEADER_LEN + probe(test.method, test.unp_size).len() => {
+            Some("the test file is too short for its compression method")
+        }
+        GpuFilter::Probe { strong: true } => None,
+        // each further file's check byte passes 1 in 256
+        GpuFilter::Probe { strong: false } if files.len() >= 2 => None,
+        GpuFilter::Probe { strong: false } => {
+            Some("the only encrypted file's compression method (PPMd or legacy) rejects too few passwords for the GPU")
+        }
+        GpuFilter::None => Some("the test file uses a compression method only the CPU can check"),
     }
 }
 

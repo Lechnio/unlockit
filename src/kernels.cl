@@ -461,7 +461,8 @@ INLINE u32 bits_msb(bits_t* s, u32 n) {
     return v;
 }
 
-INLINE int deflate_ok(bits_t* s, u64 unp) {
+// d64: Deflate64 (length code 285 = 3 + 16 extra bits, distance codes 30 and 31)
+INLINE int deflate_ok(bits_t* s, u64 unp, u32 d64) {
     u32 is_final = bits_lsb(s, 1);
     u32 type = bits_lsb(s, 2);
     if (s->eof) return 1;
@@ -476,7 +477,7 @@ INLINE int deflate_ok(bits_t* s, u64 unp) {
     if (type == 2) {
         u32 hlit = bits_lsb(s, 5), hdist = bits_lsb(s, 5), hclen = bits_lsb(s, 4);
         if (s->eof) return 1;
-        if (hlit > 29 || hdist > 29) return 0;
+        if (hlit > 29 || (hdist > 29 && !d64)) return 0;
         u32 kraft = 0;
         for (u32 i = 0; i < hclen + 4; i++) {
             u32 l = bits_lsb(s, 3);
@@ -506,11 +507,11 @@ INLINE int deflate_ok(bits_t* s, u64 unp) {
             return 0;
         } else {
             u32 li = sym - 257;
-            u32 length = LBASE[li] + bits_lsb(s, LEXT[li]);
+            u32 length = (li == 28 && d64) ? 3 + bits_lsb(s, 16) : LBASE[li] + bits_lsb(s, LEXT[li]);
             u32 dc = bits_msb(s, 5);
             if (s->eof) return 1;
-            if (dc >= 30) return 0;
-            u32 dist = DBASE[dc] + bits_lsb(s, DEXT[dc]);
+            if (dc >= 30 && !d64) return 0;
+            u32 dist = dc >= 30 ? 32769 + (dc - 30) * 16384 + bits_lsb(s, 14) : DBASE[dc] + bits_lsb(s, DEXT[dc]);
             if (s->eof) return 1;
             if (dist > out) return 0;
             out += length;
@@ -557,7 +558,7 @@ INLINE int zc_headers_ok(const u32* pk, u32 last_char, CONSTANT_AS u8* headers, 
 // Deflated test file: the start of the decrypted stream must look like deflate.
 KERNEL void zipcrypto_deflate(MASK_PARAMS, CONSTANT_AS u8* headers, CONSTANT_AS u8* checks, u32 nfiles,
                                 GLOBAL_AS const u8* body, u32 body_len, u32 crc32, u64 unp,
-                                CONSTANT_AS u8* known, u32 known_len,
+                                CONSTANT_AS u8* known, u32 known_len, u32 d64,
                                 CONSTANT_AS u32* crc_table, GLOBAL_AS u32* result) {
     SHARED u32 crc[256];
     zc_load_table(crc_table, crc);
@@ -569,7 +570,27 @@ KERNEL void zipcrypto_deflate(MASK_PARAMS, CONSTANT_AS u8* headers, CONSTANT_AS 
     for (u32 d = 0; d < cs_len; d++) {
         if (!zc_headers_ok(pk, cs[d], headers, checks, nfiles, crc, test)) continue;
         bits_t s = {{test[0], test[1], test[2]}, 0, 0, 0, probe_len, 0, body, crc};
-        if (deflate_ok(&s, unp)) emit_hit(result, (u32)(gid * cs_len + d));
+        if (deflate_ok(&s, unp, d64)) emit_hit(result, (u32)(gid * cs_len + d));
+    }
+}
+
+// Test file of another method (BZip2, LZMA, XZ, Zstandard, PPMd, ...): the
+// known bits at the start of its stream, a (value, mask) pair per byte; the
+// CPU unpacks what passes.
+KERNEL void zipcrypto_probe(MASK_PARAMS, CONSTANT_AS u8* headers, CONSTANT_AS u8* checks, u32 nfiles,
+                              CONSTANT_AS u8* body, CONSTANT_AS u8* probe, u32 probe_len,
+                              CONSTANT_AS u32* crc_table, GLOBAL_AS u32* result) {
+    SHARED u32 crc[256];
+    zc_load_table(crc_table, crc);
+    u64 gid = GID();
+    if (gid >= n) return;
+    u32 pk[3], test[3];
+    zc_prefix_keys(cs, plen, MASK_DIGITS(gid), crc, pk);
+    for (u32 d = 0; d < cs_len; d++) {
+        if (!zc_headers_ok(pk, cs[d], headers, checks, nfiles, crc, test)) continue;
+        u32 i = 0;
+        while (i < probe_len && (zc_dec(test, body[i], crc) & probe[2 * i + 1]) == probe[2 * i]) i++;
+        if (i == probe_len) emit_hit(result, (u32)(gid * cs_len + d));
     }
 }
 
@@ -619,7 +640,7 @@ INLINE void zc_check_queue(LOCAL_AS u32* queue_keys, LOCAL_AS u32* queue_ids, LO
 
 KERNEL void zipcrypto_stored(MASK_PARAMS, CONSTANT_AS u8* headers, CONSTANT_AS u8* checks, u32 nfiles,
                                GLOBAL_AS const u8* body, u32 body_len, u32 crc32, u64 unp,
-                               CONSTANT_AS u8* known, u32 known_len,
+                               CONSTANT_AS u8* known, u32 known_len, u32 d64_unused,
                                CONSTANT_AS u32* crc_table, GLOBAL_AS u32* result) {
     SHARED u32 crc[256];
     SHARED u32 queue_keys[ZC_QUEUE * 3], queue_ids[ZC_QUEUE], queued;

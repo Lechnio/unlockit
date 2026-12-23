@@ -2,7 +2,7 @@
 //! ZIP: the central directory, WinZip AES and ZipCrypto (with its
 //! known-plaintext attack plan).
 
-use super::{Kind, Options, R, Rd, Target, ZcFile, hex, le16, le32, le64, sub};
+use super::{Kind, Options, R, Rd, Target, ZcFile, hex, le16, le32, le64, sub, zip_methods, zip_ses};
 use crate::signatures::{self, Signature};
 use crate::zipcrypto_attack;
 use std::path::Path;
@@ -50,16 +50,11 @@ impl ZipEntry {
         if self.flags & DATA_DESCRIPTOR != 0 { (self.time >> 8) as u8 } else { (self.crc >> 24) as u8 }
     }
 
-    /// Lower is better: how surely this ZipCrypto file confirms a password.
-    /// A deflated file is unpacked to its exact size and CRC; a stored one only
-    /// has its CRC; an empty file has nothing but its check byte (its CRC is 0).
+    /// Lower is better: how surely and fast this ZipCrypto file confirms a
+    /// password (see `zip_methods::rank`), then the smallest. An empty file
+    /// has nothing but its check byte (its CRC is 0).
     fn verification_rank(&self) -> (bool, u8, u64) {
-        let method = match self.method {
-            METHOD_DEFLATED => 0,
-            METHOD_STORED => 1,
-            _ => 2,
-        };
-        (self.usize == 0, method, self.csize)
+        (self.usize == 0, zip_methods::rank(self.method), self.csize)
     }
 }
 
@@ -237,18 +232,77 @@ pub(super) fn analyze(rd: Rd, opts: Options) -> R<Target> {
     let ZipFile { mut data, entries } = ZipFile::read(rd)?;
     let enc: Vec<&ZipEntry> = entries.iter().filter(|e| e.is_encrypted() && !e.name.ends_with('/')).collect();
     if enc.is_empty() {
-        return Ok(Target::plain("ZIP"));
+        // SES can encrypt the central directory too; the local headers still say so
+        return match first_local_entry(&mut data)? {
+            Some(e) if e.flags & STRONG_ENCRYPTION != 0 => strong_encryption(&mut data, &[&e], true),
+            _ => Ok(Target::plain("ZIP")),
+        };
     }
     if enc.iter().any(|e| e.flags & STRONG_ENCRYPTION != 0) {
-        let mut t = Target::new("ZIP", "PKWARE Strong Encryption (SES)");
-        t.note = Some("this encryption type is not supported".into());
-        return Ok(t);
+        let ses: Vec<&ZipEntry> = enc.iter().copied().filter(|e| e.flags & STRONG_ENCRYPTION != 0).collect();
+        return strong_encryption(&mut data, &ses, false);
     }
     let aes = enc.iter().filter(|e| e.method == METHOD_AES).filter_map(|&e| Some((e, e.aes?))).min_by_key(|(e, _)| e.csize);
     match aes {
         Some((e, extra)) => winzip_aes(&mut data, e, extra, enc.len()),
         None => zipcrypto(&mut data, &enc, opts),
     }
+}
+
+/// The first file by its local header (for an archive whose central directory is encrypted).
+fn first_local_entry(data: &mut EntryData) -> R<Option<ZipEntry>> {
+    let Ok(lh) = data.rd.at(data.sfx_shift, 30) else { return Ok(None) };
+    if &lh[..4] != b"PK\x03\x04" {
+        return Ok(None);
+    }
+    let raw_name = data.rd.at(data.sfx_shift + 30, le16(&lh, 26) as usize)?;
+    Ok(Some(ZipEntry {
+        name: String::from_utf8_lossy(&raw_name).to_string(),
+        raw_name,
+        version_made: 0,
+        version_needed: le16(&lh, 4),
+        flags: le16(&lh, 6),
+        method: le16(&lh, 8),
+        time: le16(&lh, 10),
+        date: le16(&lh, 12),
+        external_attributes: 0,
+        crc: le32(&lh, 14),
+        csize: le32(&lh, 18) as u64,
+        usize: le32(&lh, 22) as u64,
+        lho: 0,
+        aes: None,
+    }))
+}
+
+/// PKWARE Strong Encryption: the smallest file's Decryption Header checks the password.
+fn strong_encryption(data: &mut EntryData, ses: &[&ZipEntry], cd_encrypted: bool) -> R<Target> {
+    let e = *ses.iter().min_by_key(|e| e.csize).ok_or("no encrypted files")?;
+    // the header is at most 2 + 16 + 4 + 256 KB; with an encrypted directory the size is unknown
+    let max = 1 << 19;
+    let len = if cd_encrypted || e.csize == 0 { max } else { e.csize.min(max) };
+    let start = data.offset(e)?;
+    let d = data.rd.at_most(start, len as usize)?;
+    let h = zip_ses::parse(&d, e.crc, e.usize)?;
+    let alg = zip_ses::algorithm_name(h.alg, h.bitlen);
+    let mut t = Target::new("ZIP", format!("PKWARE Strong Encryption (SES), {alg}, key: SHA-1 (CryptDeriveKey)"));
+    if cd_encrypted {
+        t.details.push("Central dir : encrypted (file names hidden); checked through the first file".into());
+    } else {
+        t.details.push(test_file_line(e, ses.len()));
+    }
+    t.details.extend(h.details());
+    if h.certificates_only() {
+        t.note = Some("the files are encrypted for certificate holders (public-key encryption) - there is no password; \
+                      only a recipient's private key opens them"
+            .into());
+        return Ok(t);
+    }
+    if h.cipher().is_none() {
+        t.note = Some(format!("{alg} is not supported (only AES-128/192/256 and 3DES-112/168)"));
+        return Ok(t);
+    }
+    t.kind = Some(Kind::ZipSes(Box::new(h.into_ses()?)));
+    Ok(t)
 }
 
 fn test_file_line(e: &ZipEntry, encrypted: usize) -> String {
@@ -322,22 +376,22 @@ fn zipcrypto(data: &mut EntryData, enc: &[&ZipEntry], opts: Options) -> R<Target
     for (i, e) in zc.iter().take(CHECK_FILES).enumerate() {
         let stream = data.read(e, if i == 0 { e.csize } else { HEADER_LEN })?;
         let known_start = if i == 0 { known_pick.map(|(_, s)| s.known_prefix()).unwrap_or_default() } else { vec![] };
-        files.push(ZcFile { data: stream, check_byte: e.check_byte(), crc: e.crc, method: e.method, unp_size: e.usize, known_start });
+        files.push(ZcFile { data: stream, check_byte: e.check_byte(), crc: e.crc, method: e.method, flags: e.flags, unp_size: e.usize, known_start });
     }
 
     let mut t = Target::new("ZIP", "ZipCrypto (traditional PKWARE encryption, weak)");
     t.details.push(test_file_line(main, enc.len()));
-    t.details.push(format!("Compression : method {}{}", main.method, match main.method {
-        METHOD_STORED => " (no compression)",
-        METHOD_DEFLATED => " (deflate)",
-        _ => " (unsupported - verified by check bytes only)",
+    t.details.push(format!("Compression : method {} ({})", main.method, match zip_methods::name(main.method) {
+        Some(name) if zip_methods::can_unpack(main.method) => name,
+        _ => "unsupported - verified by check bytes only",
     }));
     t.details.push(format!("CRC32       : {:08x}", main.crc));
-    if main.method != METHOD_DEFLATED && known_pick.is_none() {
+    let unpacked = main.method != METHOD_STORED && zip_methods::can_unpack(main.method);
+    if !unpacked && known_pick.is_none() {
         t.details.push(if main.usize == 0 {
             "Verification: very weak - every encrypted file is empty; many wrong passwords will match".into()
         } else {
-            "Verification: weak - no deflated file to unpack; some wrong passwords will match (listed as possible)".into()
+            "Verification: weak - no compressed file to unpack; some wrong passwords will match (listed as possible)".into()
         });
     }
     t.details.push(format!(
