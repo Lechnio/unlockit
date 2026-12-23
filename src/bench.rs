@@ -82,7 +82,7 @@ fn export_hashcat_hashes() {
                 (13600, format!("$zip2$*0*{strength}*0*{}*{}*{:x}*{}*{}*$/zip2$", hex(salt), hex(verifier), enc.len(), hex(enc), hex(auth)))
             }
             Kind::SevenZip(sz) => (11600, sz.hash().unwrap()),
-            Kind::ZipCrypto { .. } | Kind::ZipSes(_) | Kind::Pdf(_) | Kind::PdfKey(_) => continue,
+            Kind::ZipCrypto { .. } | Kind::ZipSes(_) | Kind::Pdf(_) | Kind::PdfKey(_) | Kind::RarOld(_) => continue,
         };
         std::fs::write(dir.join(format!("{name}.{mode}.hash")), hash + "\n").unwrap();
     }
@@ -197,7 +197,14 @@ mod targets {
             prev = block.into();
             data.extend_from_slice(&block);
         }
-        Kind::Rar3File { salt, data, crc, unp_size: plain.len() as u64, known_start: vec![] }
+        Kind::Rar3File { salt, data, crc, unp_size: plain.len() as u64, known_start: vec![], file: Default::default() }
+    }
+
+    /// A synthetic RAR 4 archive with one 20 KB text file: RAR 2.9 compressed, or under an old cipher.
+    pub fn rar4_archive(how: crate::archive::rar4_tests::How) -> Kind {
+        use crate::archive::rar4_tests::{TestFile, target, text};
+        let plain = text(20_000);
+        target(&[TestFile { name: "notes.txt", plain: &plain, how }], PASSWORD).kind.expect("checkable")
     }
 
     pub fn rar3_hp() -> Kind {
@@ -337,6 +344,10 @@ fn every_format() -> Vec<(&'static str, Kind)> {
         ("rar5", targets::rar5()),
         ("rar3-hp", targets::rar3_hp()),
         ("rar3-file", targets::rar3_file()),
+        ("rar3-lz", targets::rar4_archive(crate::archive::rar4_tests::How::Lz)),
+        ("rar3-ppm", targets::rar4_archive(crate::archive::rar4_tests::How::Ppm)),
+        ("rar15-stored", targets::rar4_archive(crate::archive::rar4_tests::How::Old(crate::archive::OldCipher::Rar15))),
+        ("rar20-stored", targets::rar4_archive(crate::archive::rar4_tests::How::Old(crate::archive::OldCipher::Rar20))),
         ("zip-aes128", targets::zip_aes(16)),
         ("zip-aes192", targets::zip_aes(24)),
         ("zip-aes256", targets::zip_aes(32)),
@@ -416,6 +427,7 @@ fn hashcat_example_hashes_verify() {
         crc: u32::from_le_bytes(unhex("49b0a846").try_into().unwrap()),
         unp_size: 14,
         known_start: vec![],
+        file: Default::default(),
     };
     let rar5 = Kind::Rar5 {
         salt: unhex("38466361001011015181344360681307").try_into().unwrap(),

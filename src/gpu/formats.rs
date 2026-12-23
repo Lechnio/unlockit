@@ -35,6 +35,7 @@ impl KernelSpec {
         let filter = |name, args| KernelSpec { name, args, returns_keys: false, items_per_thread: 1 };
         let keys = |name, args| KernelSpec { name, args, returns_keys: true, items_per_thread: 1 };
         match kind {
+            Kind::RarOld(_) => unreachable!("the old RAR ciphers run on the CPU (gpu::unsupported_reason)"),
             Kind::Rar5 { salt, kdf, check } => {
                 let check = be_words(check);
                 filter("rar5", vec![U32((1 << kdf) + 32), Words(be_words(salt)), U32(check[0]), U32(check[1])])

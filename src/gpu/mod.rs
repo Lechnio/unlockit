@@ -47,6 +47,7 @@ pub enum Api {
 /// Why this attack cannot run on the GPU, or `None` if it can.
 pub fn unsupported_reason(kind: &Kind, mask: &Mask) -> Option<&'static str> {
     match kind {
+        Kind::RarOld(_) => Some("the old RAR ciphers (1.5, 2.0) are checked on the CPU only"),
         Kind::Pdf(p) if p.r >= 5 && mask.max > crate::pdf::GPU_MAX_PW_AES256 => {
             Some("the AES-256 PDF kernels handle passwords up to 32 characters")
         }

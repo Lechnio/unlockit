@@ -6,8 +6,11 @@
 //! - `zip_writer`: the decrypted copy written after the ZipCrypto attack
 
 mod deflate64;
+mod ppmd;
 mod rar4;
 mod rar5;
+mod rar_check;
+mod unpack29;
 mod zip;
 mod zip_legacy;
 pub mod zip_methods;
@@ -19,6 +22,11 @@ mod zip_writer;
 pub use zip::{AttackPlan, EncryptedEntry, first_entry_data, zipcrypto_entry};
 pub use zip_ses::Ses;
 pub use zip_writer::write_decrypted_zip;
+#[cfg(test)]
+pub(crate) use rar_check::OldCipher;
+pub use rar_check::{RarData, RarOld, rar3_file_matches};
+#[cfg(test)]
+pub(crate) use rar4::tests as rar4_tests;
 
 use crate::signatures::Signature;
 use std::fmt::Write as _;
@@ -55,7 +63,10 @@ pub enum Kind {
     Rar5 { salt: [u8; 16], kdf: u8, check: [u8; 8] },
     Rar3Hp { salt: [u8; 8], enc: [u8; 16] },
     /// `known_start`: the header the stored file is assumed to start with (see `Options`).
-    Rar3File { salt: [u8; 8], data: Vec<u8>, crc: u32, unp_size: u64, known_start: Vec<u8> },
+    /// `data`: the encrypted file, or its first 64 MB (`file.rest` says where the rest is).
+    Rar3File { salt: [u8; 8], data: Vec<u8>, crc: u32, unp_size: u64, known_start: Vec<u8>, file: RarData },
+    /// A stored file under the RAR 1.5 or 2.0 cipher (CPU only).
+    RarOld(Box<RarOld>),
     ZipCrypto { files: Vec<ZcFile> },
     ZipAes { salt: Vec<u8>, klen: usize, verifier: [u8; 2], enc: Vec<u8>, auth: [u8; 10] },
     /// PKWARE Strong Encryption with a password.
@@ -178,13 +189,14 @@ fn with_sfx_note(mut t: Target, p: usize) -> Target {
 struct Rd {
     f: File,
     len: u64,
+    path: std::path::PathBuf,
 }
 
 impl Rd {
     fn open(path: &Path) -> R<Self> {
         let f = File::open(path).map_err(|e| format!("cannot open file: {e}"))?;
         let len = f.metadata().map_err(|e| e.to_string())?.len();
-        Ok(Rd { f, len })
+        Ok(Rd { f, len, path: path.to_path_buf() })
     }
 
     fn at(&mut self, off: u64, n: usize) -> R<Vec<u8>> {

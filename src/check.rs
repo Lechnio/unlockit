@@ -22,6 +22,7 @@ pub fn cpu_batch(kind: &Kind) -> u64 {
     match kind {
         Kind::Rar5 { .. } => 32,
         Kind::Rar3Hp { .. } | Kind::Rar3File { .. } => 4,
+        Kind::RarOld(_) => 256,
         Kind::ZipAes { .. } => 2048,
         Kind::ZipSes(_) => 1 << 14,
         Kind::ZipCrypto { .. } => 1 << 16,
@@ -53,6 +54,8 @@ pub fn match_is_conclusive(kind: &Kind) -> bool {
             (m != zip_methods::STORED && zip_methods::can_unpack(m)) || !files[0].known_start.is_empty()
         }
         Kind::SevenZip(sz) => sz.crc.is_some(),
+        // a stored file under the old RAR ciphers: only its CRC-32, unless its header is known
+        Kind::RarOld(old) => !old.known_start.is_empty(),
         _ => true,
     }
 }
@@ -110,6 +113,7 @@ pub fn check(kind: &Kind, pw: &[u8]) -> bool {
             let (key, iv) = rar3_kdf(pw, salt);
             rar3_key_matches(kind, &key, &iv)
         }
+        Kind::RarOld(old) => old.check(pw),
         Kind::ZipAes { salt, klen, verifier, enc, auth } => zip_aes(pw, salt, *klen, verifier, enc, auth),
         Kind::ZipCrypto { files } => zipcrypto(files, pw),
         Kind::ZipSes(ses) => ses.check(pw),
@@ -136,8 +140,8 @@ pub fn rar3_key_matches(kind: &Kind, key: &[u8; 16], iv: &[u8; 16]) -> bool {
             aes::Aes128::new(&(*key).into()).decrypt_block(&mut block);
             block.iter().zip(iv).take(RAR3_END_BLOCK.len()).map(|(b, v)| b ^ v).eq(RAR3_END_BLOCK)
         }
-        Kind::Rar3File { data, crc, unp_size, known_start, .. } => {
-            starts_with_known(key, iv, data, known_start) && rar3_file(key, iv, data, *crc, *unp_size)
+        Kind::Rar3File { data, crc, unp_size, known_start, file, .. } => {
+            starts_with_known(key, iv, data, known_start) && crate::archive::rar3_file_matches(key, iv, data, file, *crc, *unp_size)
         }
         _ => false,
     }
@@ -152,24 +156,6 @@ fn starts_with_known(key: &[u8; 16], iv: &[u8; 16], data: &[u8], known: &[u8]) -
     let mut block = *aes::Block::from_slice(first);
     aes::Aes128::new(&(*key).into()).decrypt_block(&mut block);
     block.iter().zip(iv).zip(known).all(|((b, v), k)| b ^ v == *k)
-}
-
-fn rar3_file(key: &[u8; 16], iv: &[u8; 16], data: &[u8], crc: u32, unp_size: u64) -> bool {
-    let ciphertext = data.as_chunks::<16>().0;
-    let mut blocks: Vec<aes::Block> = ciphertext.iter().map(|&c| c.into()).collect();
-    aes::Aes128::new(&(*key).into()).decrypt_blocks(&mut blocks);
-
-    let mut remaining = unp_size as usize;
-    let mut hasher = crc32fast::Hasher::new();
-    let mut prev: &[u8] = iv;
-    for (plain, cipher) in blocks.iter_mut().zip(ciphertext) {
-        plain.iter_mut().zip(prev).for_each(|(p, c)| *p ^= c);
-        let take = remaining.min(16);
-        hasher.update(&plain[..take]);
-        remaining -= take;
-        prev = cipher;
-    }
-    hasher.finalize() == crc
 }
 
 /// The 2-byte verifier sits right after the two keys in the PBKDF2 output, so
