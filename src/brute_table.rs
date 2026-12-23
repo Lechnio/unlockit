@@ -24,8 +24,10 @@ const SPEEDS: &[(&str, f64)] = &[
 const SETS: &[(&str, u32)] = &[("digits", 10), ("letters a-Z", 52), ("letters + digits", 62), ("all printable", 95)];
 const LENGTHS: &[i32] = &[6, 8, 10];
 
-const HOUR: f64 = 3600.0;
-const MONTH: f64 = 30.0 * 86400.0;
+const DAY: f64 = 86400.0;
+const MONTH: f64 = 30.0 * DAY;
+/// Beyond this the hardware will have changed before the search could end.
+const DECADE: f64 = 10.0 * 31_557_600.0;
 
 fn duration(s: f64) -> String {
     if s < 1.0 {
@@ -44,14 +46,17 @@ fn duration(s: f64) -> String {
     unreachable!()
 }
 
-/// Fill and text colours: green under an hour, orange under a month, red beyond.
+/// Fill and text colours: green under a day, orange under a month, red under
+/// ten years, dark red beyond (not worth estimating: the hardware will change first).
 fn colours(s: f64) -> (&'static str, &'static str) {
-    if s < HOUR {
+    if s < DAY {
         ("#d8efc4", "#27500a")
     } else if s < MONTH {
         ("#fbe1b4", "#633806")
-    } else {
+    } else if s < DECADE {
         ("#f6c9c9", "#791f1f")
+    } else {
+        ("#7a1f1f", "#fbe3e3")
     }
 }
 
@@ -89,11 +94,11 @@ fn svg() -> String {
     }
     let legend_y = head_h + row_h * SPEEDS.len() as f64 + 24.0;
     let mut x = 8.0;
-    for (label, s) in [("under an hour", 1.0), ("under a month", HOUR * 2.0), ("longer", MONTH * 2.0)] {
-        let (fill, ink) = colours(s);
+    for (label, s) in [("under a day", 1.0), ("under a month", DAY * 2.0), ("under 10 years", MONTH * 2.0), ("over 10 years", DECADE * 2.0)] {
+        let (fill, _) = colours(s);
         out += &format!(r#"<rect x="{x}" y="{}" width="14" height="14" rx="3" fill="{fill}"/>"#, legend_y - 11.0);
-        out += &text(x + 20.0, legend_y, "start", 400, 12, ink, label);
-        x += 130.0;
+        out += &text(x + 20.0, legend_y, "start", 400, 12, "#2c2c2c", label);
+        x += 125.0;
     }
     out += &text(width - 8.0, legend_y, "end", 400, 12, "#5e5e5e", "every password of the length, RTX 4070 Ti SUPER");
     out += "</svg>\n";

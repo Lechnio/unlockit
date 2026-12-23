@@ -98,7 +98,7 @@ hashcat / John the Ripper format.
 Every password of a length, on an RTX 4070 Ti SUPER:
 
 <p align="center">
-  <img src="assets/brute-force.svg" alt="Time to try every password of 6, 8 and 10 characters (digits, letters, letters and digits, all printable) for each format: green under an hour, orange under a month, red longer"/>
+  <img src="assets/brute-force.svg" alt="Time to try every password of 6, 8 and 10 characters (digits, letters, letters and digits, all printable) for each format: green under a day, orange under a month, red under 10 years, dark red beyond, by when the hardware will have changed"/>
 </p>
 
 Formats whose keys come from Argon2id (KeePass KDBX4, LibreOffice's
