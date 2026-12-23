@@ -6,6 +6,8 @@
 mod archive;
 #[cfg(test)]
 mod bench;
+#[cfg(test)]
+mod brute_table;
 mod candidates;
 mod check;
 mod cpu;
